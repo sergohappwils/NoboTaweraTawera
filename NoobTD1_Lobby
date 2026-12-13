@@ -1,0 +1,2327 @@
+-- ============================================================================
+-- NTD 2 // LOBBY AUTO-MATCHMAKER & STEALTH HUB
+-- Target Place: Lobby (107692872394679) | Game (119605886470505)
+-- ============================================================================
+
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+local S = {
+    Players = game:GetService("Players"),
+    ReplicatedStorage = game:GetService("ReplicatedStorage"),
+    RunService = game:GetService("RunService"),
+    UserInputService = game:GetService("UserInputService"),
+    HttpService = game:GetService("HttpService"),
+    VirtualUser = game:GetService("VirtualUser"),
+    CoreGui = game:GetService("CoreGui"),
+    GuiService = game:GetService("GuiService"),
+    TeleportService = game:GetService("TeleportService"),
+}
+
+local RNG = Random.new(math.floor((os.clock() % 1000) * 1000000) + os.time())
+
+local Config
+
+local function randFloat(minVal, maxVal)
+    if minVal >= maxVal then
+        return minVal
+    end
+    return RNG:NextNumber(minVal, maxVal)
+end
+
+local function jitter(base, pct)
+    if not Config or not Config.HumanizeTiming then
+        return base
+    end
+    local p = pct or 0.18
+    return base * RNG:NextNumber(1 - p, 1 + p)
+end
+
+local function hDelay(humanMin, humanMax, fastVal)
+    if Config and Config.HumanizeTiming then
+        return randFloat(humanMin, humanMax)
+    end
+    return fastVal
+end
+
+local ENV = (type(getgenv) == "function" and getgenv()) or _G
+local LocalPlayer = S.Players.LocalPlayer or S.Players.PlayerAdded:Wait()
+
+local mySeq = (ENV.__NTD2_LOBBY_SEQ or 0) + 1
+ENV.__NTD2_LOBBY_SEQ = mySeq
+
+if ENV.NTD2LobbyHub and type(ENV.NTD2LobbyHub.Unload) == "function" then
+    pcall(function()
+        ENV.NTD2LobbyHub:Unload()
+    end)
+end
+
+local Controller = {
+    Running = true,
+    Connections = {},
+    Threads = {},
+}
+ENV.NTD2LobbyHub = Controller
+
+-- ============================================================================
+-- 1. CONSTANTS, STATE & DEFAULT CONFIG
+-- ============================================================================
+local PLACE_IDS = {
+    LOBBY = 107692872394679,
+    GAME = 119605886470505,
+    AFK = 93181325090236,
+}
+
+local ROOT_FOLDER = "NTD2_Hub"
+local CONFIG_FOLDER = ROOT_FOLDER .. "/Configs"
+local CACHE_FOLDER = ROOT_FOLDER .. "/cache"
+local LOADER_SETTINGS_PATH = ROOT_FOLDER .. "/loader_settings.json"
+local STARTUP_DELAY_PATH = ROOT_FOLDER .. "/startup_delay.txt"
+local KICK_LOG_PATH = ROOT_FOLDER .. "/kick_log.txt"
+local LOADER_CACHE_PATH = CACHE_FOLDER .. "/loader_cache.luau"
+
+local function getConfigPath()
+    local uid = LocalPlayer and LocalPlayer.UserId or 0
+    local key = (type(uid) == "number" and uid > 0) and tostring(uid) or tostring(LocalPlayer and LocalPlayer.Name or "Default")
+    return CONFIG_FOLDER .. "/" .. key .. "_lobby.json"
+end
+
+local DefaultConfig = {
+    AutoJoin = true,
+    JoinDelay = 10,
+    SoloOnly = true,
+    AutoStart = true,
+    SelectedMap = "Baseplate",
+    SelectedDifficulty = "Medium",
+    SelectedModifiers = {},
+    MaxPlayers = 1,
+    FriendsOnly = false,
+    HumanizeTiming = true,
+    AntiAFK = true,
+    HumanIdleNudge = true,
+    FPSCap = 0,
+    AutoExecuteOnTP = true,
+}
+
+local function cloneDefaultConfig()
+    local c = {}
+    for k, v in pairs(DefaultConfig) do
+        if type(v) == "table" then
+            c[k] = table.clone(v)
+        else
+            c[k] = v
+        end
+    end
+    return c
+end
+
+Config = cloneDefaultConfig()
+
+local State = {
+    CurrentCharacter = LocalPlayer.Character,
+    LobbyBootAt = os.clock(),
+    Modules = {},
+    Remotes = {},
+    LobbyConstants = {
+        MAX_PARTY = 6,
+        REQUEST_COOLDOWN = 0.2,
+    },
+    MatchConfigSig = "",
+    ActivePad = nil,
+    JoinAttempted = false,
+    ConfiguredForPad = nil,
+    BusyJoining = false,
+    PartyBusy = false,
+    IdleNudgeBusy = false,
+    LastStatus = "Initializing",
+    LastKickLogMsg = "",
+    NextBackupAntiAFKAt = os.clock() + randFloat(60, 105),
+    NextIdleNudgeAt = os.clock() + randFloat(25, 55),
+    NextConfigSyncAt = os.clock() + 2.0,
+    NextRetryJoinAt = 0,
+    JoinTargetDelay = nil,
+    Logs = {},
+    LogsDirty = false,
+    UIDirty = false,
+}
+
+local Theme = {
+    Bg = Color3.fromRGB(15, 17, 24),
+    Sidebar = Color3.fromRGB(21, 24, 34),
+    Card = Color3.fromRGB(28, 32, 45),
+    Input = Color3.fromRGB(19, 22, 31),
+    Stroke = Color3.fromRGB(49, 57, 81),
+    Accent = Color3.fromRGB(64, 156, 255),
+    Green = Color3.fromRGB(46, 196, 138),
+    Amber = Color3.fromRGB(245, 178, 36),
+    Red = Color3.fromRGB(239, 68, 92),
+    Purple = Color3.fromRGB(160, 88, 247),
+    Text = Color3.fromRGB(241, 245, 249),
+    SubText = Color3.fromRGB(148, 163, 184),
+}
+
+local F = {}
+local UI = {
+    Refreshers = {},
+}
+
+function F.TrackConn(conn)
+    if conn then
+        if not Controller.Running then
+            pcall(function() conn:Disconnect() end)
+            return conn
+        end
+        table.insert(Controller.Connections, conn)
+    end
+    return conn
+end
+
+function F.SpawnLoop(fn)
+    local th = task.spawn(fn)
+    table.insert(Controller.Threads, th)
+    return th
+end
+
+function F.Log(msg)
+    local line = os.date("%H:%M:%S") .. " | " .. tostring(msg)
+    table.insert(State.Logs, 1, line)
+    if #State.Logs > 60 then
+        State.Logs[61] = nil
+    end
+    State.LogsDirty = true
+    if UI.LogLabel then
+        pcall(function()
+            UI.LogLabel.Text = table.concat(State.Logs, "\n")
+        end)
+    end
+end
+
+function F.SetStatus(txt)
+    State.LastStatus = tostring(txt or "Idle")
+    if UI.StatusLabel then
+        pcall(function()
+            UI.StatusLabel.Text = string.format("%s | %s", Config.SelectedMap .. " (" .. Config.SelectedDifficulty .. ")", State.LastStatus)
+        end)
+    end
+end
+
+F.TrackConn(LocalPlayer.CharacterAdded:Connect(function(char)
+    State.CurrentCharacter = char
+end))
+F.TrackConn(LocalPlayer.CharacterRemoving:Connect(function()
+    State.CurrentCharacter = nil
+end))
+
+-- ============================================================================
+-- 2. FILESYSTEM, ATOMIC PERSISTENCE, FPS CAP & KICK LOGGER
+-- ============================================================================
+function F.EnsureFolders()
+    pcall(function()
+        if makefolder and isfolder then
+            if not isfolder(ROOT_FOLDER) then makefolder(ROOT_FOLDER) end
+            if not isfolder(CONFIG_FOLDER) then makefolder(CONFIG_FOLDER) end
+            if not isfolder(CACHE_FOLDER) then makefolder(CACHE_FOLDER) end
+        end
+    end)
+end
+F.EnsureFolders()
+
+local function atomicWriteFile(path, content)
+    if not writefile then return false end
+    F.EnsureFolders()
+    local tmpPath = path .. ".tmp"
+    local bakPath = path .. ".bak"
+    local okTmp = pcall(writefile, tmpPath, content)
+    if okTmp then
+        if isfile and readfile and isfile(tmpPath) then
+            local okRead, readBack = pcall(readfile, tmpPath)
+            if not okRead or readBack ~= content then
+                pcall(function() if delfile then delfile(tmpPath) end end)
+                return false
+            end
+        end
+        if isfile and readfile and isfile(path) then
+            local okOld, oldRaw = pcall(readfile, path)
+            if okOld and type(oldRaw) == "string" and oldRaw ~= "" then
+                pcall(writefile, bakPath, oldRaw)
+            end
+        end
+        local okMain = pcall(writefile, path, content)
+        pcall(function() if isfile and delfile and isfile(tmpPath) then delfile(tmpPath) end end)
+        if okMain then
+            pcall(writefile, bakPath, content)
+            return true
+        end
+        return false
+    end
+    local okDirect = pcall(writefile, path, content)
+    if okDirect then
+        pcall(writefile, bakPath, content)
+    end
+    return okDirect
+end
+
+local function readJsonWithBackup(path)
+    if not (isfile and readfile) then return nil end
+    local function tryDecode(p)
+        if not isfile(p) then return nil end
+        local okR, raw = pcall(readfile, p)
+        if not okR or type(raw) ~= "string" or raw == "" then return nil end
+        local okD, dec = pcall(S.HttpService.JSONDecode, S.HttpService, raw)
+        if okD and type(dec) == "table" then
+            return dec
+        end
+        return nil
+    end
+    return tryDecode(path) or tryDecode(path .. ".bak")
+end
+
+function F.SyncLoaderSettings(writeOut)
+    pcall(function()
+        local existing = readJsonWithBackup(LOADER_SETTINGS_PATH) or {}
+        if writeOut then
+            existing.autoExecute = Config.AutoExecuteOnTP == true
+            local okE, encoded = pcall(S.HttpService.JSONEncode, S.HttpService, existing)
+            if okE and type(encoded) == "string" then
+                atomicWriteFile(LOADER_SETTINGS_PATH, encoded)
+            end
+        else
+            if type(existing.autoExecute) == "boolean" then
+                Config.AutoExecuteOnTP = existing.autoExecute
+            end
+        end
+    end)
+
+    pcall(function()
+        if isfile and writefile and not isfile(STARTUP_DELAY_PATH) then
+            writefile(STARTUP_DELAY_PATH, "3")
+        end
+    end)
+end
+
+function F.SaveConfig()
+    pcall(function()
+        if not writefile then return end
+        local out = {}
+        for k in pairs(DefaultConfig) do
+            if type(Config[k]) == "table" then
+                out[k] = table.clone(Config[k])
+            else
+                out[k] = Config[k]
+            end
+        end
+        local okE, encoded = pcall(S.HttpService.JSONEncode, S.HttpService, out)
+        if okE and type(encoded) == "string" then
+            atomicWriteFile(getConfigPath(), encoded)
+        end
+    end)
+    F.SyncLoaderSettings(true)
+end
+
+function F.LoadConfig()
+    pcall(function()
+        local dec = readJsonWithBackup(getConfigPath())
+        if type(dec) == "table" then
+            for k, def in pairs(DefaultConfig) do
+                if k == "SelectedModifiers" then
+                    if type(dec[k]) == "table" then
+                        local mods = {}
+                        local seen = {}
+                        for _, m in ipairs(dec[k]) do
+                            if type(m) == "string" and m ~= "" and not seen[m] then
+                                seen[m] = true
+                                table.insert(mods, m)
+                            end
+                        end
+                        Config.SelectedModifiers = mods
+                    end
+                elseif dec[k] ~= nil and typeof(dec[k]) == typeof(def) then
+                    Config[k] = dec[k]
+                end
+            end
+        end
+    end)
+
+    Config.JoinDelay = math.clamp(math.floor((tonumber(Config.JoinDelay) or 10) + 0.5), 3, 30)
+    Config.MaxPlayers = math.clamp(math.floor((tonumber(Config.MaxPlayers) or 1) + 0.5), 1, 6)
+    Config.FPSCap = math.clamp(math.floor(tonumber(Config.FPSCap) or 0), 0, 240)
+    if Config.SoloOnly then
+        Config.MaxPlayers = 1
+    end
+    F.SyncLoaderSettings(false)
+end
+F.LoadConfig()
+
+function F.ApplyFPSCap(cap)
+    local n = math.clamp(math.floor(tonumber(cap) or 0), 0, 240)
+    local fn = (type(setfpscap) == "function" and setfpscap)
+        or (type(set_fps_cap) == "function" and set_fps_cap)
+        or (type(ENV.setfpscap) == "function" and ENV.setfpscap)
+        or (type(ENV.set_fps_cap) == "function" and ENV.set_fps_cap)
+    if fn then
+        pcall(fn, n)
+    end
+end
+
+function F.AppendKickLog(source, msg)
+    local clean = tostring(msg or ""):gsub("[\r\n]+", " "):match("^%s*(.-)%s*$") or ""
+    if clean == "" or clean == State.LastKickLogMsg then return end
+    State.LastKickLogMsg = clean
+    local entry = string.format("[%s] Kick/Disconnect (%s): %s\n", os.date("%Y-%m-%d %H:%M:%S"), tostring(source or "Unknown"), clean)
+    F.Log("KICK/DC: " .. clean)
+    pcall(function()
+        F.EnsureFolders()
+        if appendfile then
+            appendfile(KICK_LOG_PATH, entry)
+        elseif writefile then
+            local prev = (isfile and readfile and isfile(KICK_LOG_PATH)) and readfile(KICK_LOG_PATH) or ""
+            writefile(KICK_LOG_PATH, tostring(prev) .. entry)
+        end
+    end)
+end
+
+function F.BindKickLogger()
+    pcall(function()
+        F.TrackConn(S.GuiService.ErrorMessageChanged:Connect(function()
+            local ok, msg = pcall(function() return S.GuiService:GetErrorMessage() end)
+            if ok and type(msg) == "string" and msg ~= "" then
+                F.AppendKickLog("GuiService", msg)
+            end
+        end))
+        local okCur, curErr = pcall(function() return S.GuiService:GetErrorMessage() end)
+        if okCur and type(curErr) == "string" and curErr ~= "" then
+            F.AppendKickLog("GuiService", curErr)
+        end
+    end)
+
+    local function watchPromptGui(pg)
+        if not pg then return end
+        local function hookLabel(inst)
+            if inst:IsA("TextLabel") and (inst.Name == "ErrorMessage" or inst.Name == "MessageText") then
+                if inst.Text ~= "" then
+                    F.AppendKickLog("PromptGui", inst.Text)
+                end
+                F.TrackConn(inst:GetPropertyChangedSignal("Text"):Connect(function()
+                    if inst.Text ~= "" then
+                        F.AppendKickLog("PromptGui", inst.Text)
+                    end
+                end))
+            end
+        end
+        for _, d in ipairs(pg:GetDescendants()) do
+            hookLabel(d)
+        end
+        F.TrackConn(pg.DescendantAdded:Connect(hookLabel))
+    end
+
+    pcall(function()
+        local promptGui = S.CoreGui:FindFirstChild("RobloxPromptGui")
+        if promptGui then
+            watchPromptGui(promptGui)
+        else
+            F.TrackConn(S.CoreGui.ChildAdded:Connect(function(ch)
+                if ch.Name == "RobloxPromptGui" then
+                    watchPromptGui(ch)
+                end
+            end))
+        end
+    end)
+end
+
+function F.ArmTeleportReload()
+    if not Config.AutoExecuteOnTP then return end
+    if ENV.__NTD2_TP_ARMED then return end
+
+    local qot = (type(queue_on_teleport) == "function" and queue_on_teleport)
+        or (type(queueonteleport) == "function" and queueonteleport)
+        or (type(syn) == "table" and type(syn.queue_on_teleport) == "function" and syn.queue_on_teleport)
+        or (type(fluxus) == "table" and type(fluxus.queue_on_teleport) == "function" and fluxus.queue_on_teleport)
+    if not qot then return end
+
+    local payload = nil
+    pcall(function()
+        if isfile and readfile and isfile(LOADER_CACHE_PATH) then
+            local src = readfile(LOADER_CACHE_PATH)
+            if type(src) == "string" and #src > 40 then
+                payload = "pcall(function() local e=(type(getgenv)=='function' and getgenv()) or _G; e.__NTD2_FROM_TP=true end)\n" .. src
+            end
+        end
+    end)
+
+    if payload then
+        local ok = pcall(qot, payload)
+        if ok then
+            ENV.__NTD2_TP_ARMED = true
+            F.Log("Armed queue_on_teleport from loader_cache")
+        end
+    end
+end
+
+-- ============================================================================
+-- 3. DYNAMIC MATCHCONFIG & REMOTES
+-- ============================================================================
+function F.IsLobbyPlace()
+    if S.ReplicatedStorage:FindFirstChild("GameState") then
+        return false
+    end
+    if workspace:FindFirstChild("Lobby") then
+        return true
+    end
+    return game.PlaceId == PLACE_IDS.LOBBY
+end
+
+function F.ComputeMatchConfigSig(mc)
+    if type(mc) ~= "table" then return "" end
+    local parts = {}
+    if type(mc.Maps) == "table" then
+        for _, m in ipairs(mc.Maps) do
+            local diffs = type(m.Difficulties) == "table" and table.concat(m.Difficulties, ",") or "*"
+            table.insert(parts, "M:" .. tostring(m.Id) .. ":" .. tostring(m.Hidden == true) .. ":" .. diffs)
+        end
+    end
+    if type(mc.Difficulties) == "table" then
+        for _, d in ipairs(mc.Difficulties) do
+            table.insert(parts, "D:" .. tostring(d.Id) .. ":" .. tostring(d.MaxWaves))
+        end
+    end
+    if type(mc.Modifiers) == "table" then
+        for _, mod in ipairs(mc.Modifiers) do
+            table.insert(parts, "X:" .. tostring(mod.Id) .. ":" .. tostring(mod.RewardBonus))
+        end
+    end
+    return table.concat(parts, "|")
+end
+
+function F.GetPickableMaps()
+    local mc = State.Modules.MatchConfig
+    local out = {}
+    if type(mc) ~= "table" or type(mc.Maps) ~= "table" then
+        return {
+            { Id = Config.SelectedMap or "Baseplate", DisplayName = string.upper(Config.SelectedMap or "BASEPLATE"), Rating = "Easy" }
+        }
+    end
+    for _, m in ipairs(mc.Maps) do
+        local pickable = false
+        if type(mc.isPickable) == "function" then
+            local ok, res = pcall(mc.isPickable, m.Id)
+            pickable = ok and res == true
+        else
+            pickable = m.Hidden ~= true
+        end
+        if pickable then
+            table.insert(out, m)
+        end
+    end
+    return out
+end
+
+function F.GetDifficultiesForMap(mapId)
+    local mc = State.Modules.MatchConfig
+    local out = {}
+    if type(mc) ~= "table" or type(mc.Difficulties) ~= "table" then
+        return {
+            { Id = "Easy", DisplayName = "EASY", MaxWaves = 15 },
+            { Id = "Medium", DisplayName = "MEDIUM", MaxWaves = 20 },
+            { Id = "Hard", DisplayName = "HARD", MaxWaves = 25 },
+        }
+    end
+    local allowedIds = nil
+    if type(mc.difficultiesFor) == "function" then
+        local ok, res = pcall(mc.difficultiesFor, mapId)
+        if ok and type(res) == "table" then
+            allowedIds = res
+        end
+    end
+    for _, d in ipairs(mc.Difficulties) do
+        if not allowedIds or table.find(allowedIds, d.Id) ~= nil then
+            table.insert(out, d)
+        end
+    end
+    return out
+end
+
+function F.GetModifiersList()
+    local mc = State.Modules.MatchConfig
+    if type(mc) == "table" and type(mc.Modifiers) == "table" then
+        return mc.Modifiers
+    end
+    return {}
+end
+
+function F.SanitizeSelectionAgainstMatchConfig()
+    local mc = State.Modules.MatchConfig
+    if type(mc) ~= "table" then return false end
+
+    local changed = false
+    local pickable = F.GetPickableMaps()
+    local mapValid = false
+    for _, m in ipairs(pickable) do
+        if m.Id == Config.SelectedMap then
+            mapValid = true
+            break
+        end
+    end
+    if not mapValid then
+        local fallbackMap = mc.DefaultMap
+        local defValid = false
+        for _, m in ipairs(pickable) do
+            if m.Id == fallbackMap then
+                defValid = true
+                break
+            end
+        end
+        Config.SelectedMap = (defValid and fallbackMap) or (pickable[1] and pickable[1].Id) or "Baseplate"
+        changed = true
+    end
+
+    local diffs = F.GetDifficultiesForMap(Config.SelectedMap)
+    local diffValid = false
+    for _, d in ipairs(diffs) do
+        if d.Id == Config.SelectedDifficulty then
+            diffValid = true
+            break
+        end
+    end
+    if not diffValid then
+        local chosen = nil
+        for _, d in ipairs(diffs) do
+            if d.Id == mc.DefaultDifficulty then
+                chosen = d.Id
+                break
+            end
+        end
+        Config.SelectedDifficulty = chosen or (diffs[1] and diffs[1].Id) or "Medium"
+        changed = true
+    end
+
+    local validMods = {}
+    for _, mod in ipairs(F.GetModifiersList()) do
+        validMods[mod.Id] = true
+    end
+    local cleanedMods = {}
+    local seen = {}
+    for _, id in ipairs(Config.SelectedModifiers or {}) do
+        if validMods[id] and not seen[id] then
+            seen[id] = true
+            table.insert(cleanedMods, id)
+        else
+            changed = true
+        end
+    end
+    Config.SelectedModifiers = cleanedMods
+
+    if changed then
+        F.SaveConfig()
+    end
+    return changed
+end
+
+function F.RefreshMatchConfig(forceRebuild)
+    local modulesFolder = S.ReplicatedStorage:FindFirstChild("Modules")
+    if not modulesFolder then return false end
+
+    local mcInst = modulesFolder:FindFirstChild("MatchConfig")
+    if mcInst and mcInst:IsA("ModuleScript") then
+        local ok, mod = pcall(require, mcInst)
+        if ok and type(mod) == "table" then
+            State.Modules.MatchConfig = mod
+            local sig = F.ComputeMatchConfigSig(mod)
+            if sig ~= State.MatchConfigSig or forceRebuild then
+                State.MatchConfigSig = sig
+                F.SanitizeSelectionAgainstMatchConfig()
+                if UI.RebuildDynamicMatchUI then
+                    pcall(UI.RebuildDynamicMatchUI)
+                end
+            end
+        end
+    end
+
+    local lcInst = modulesFolder:FindFirstChild("LobbyConstants")
+    if lcInst and lcInst:IsA("ModuleScript") then
+        local ok, lc = pcall(require, lcInst)
+        if ok and type(lc) == "table" then
+            State.Modules.LobbyConstants = lc
+            State.LobbyConstants.MAX_PARTY = tonumber(lc.MAX_PARTY) or 6
+            State.LobbyConstants.REQUEST_COOLDOWN = tonumber(lc.REQUEST_COOLDOWN) or 0.2
+        end
+    end
+
+    return State.Modules.MatchConfig ~= nil
+end
+
+function F.BindRemotes()
+    local rem = S.ReplicatedStorage:WaitForChild("Remotes", 15)
+    if not rem then return false end
+    State.Remotes.PartyAction = rem:FindFirstChild("PartyAction") or rem:WaitForChild("PartyAction", 10)
+    State.Remotes.Rejoin = rem:FindFirstChild("Rejoin")
+    State.Remotes.Teleport = rem:FindFirstChild("Teleport")
+    return State.Remotes.PartyAction ~= nil
+end
+
+function F.InvokeParty(action, arg)
+    local remote = State.Remotes.PartyAction
+    if not remote then
+        return false, false, "PartyAction remote missing"
+    end
+    local deadline = os.clock() + 5.0
+    while State.PartyBusy and Controller.Running do
+        if os.clock() >= deadline then
+            return false, false, "PartyAction busy"
+        end
+        task.wait(0.03)
+    end
+    if not Controller.Running then
+        return false, false, "Stopped"
+    end
+    State.PartyBusy = true
+    local ok, success, errMsg = pcall(remote.InvokeServer, remote, action, arg)
+    State.PartyBusy = false
+    return ok, success, errMsg
+end
+
+-- ============================================================================
+-- 4. ELEVATOR / PAD SCANNING, LEGIT WALK & NON-EMPTY VERIFICATION
+-- ============================================================================
+local function splitCSV(str)
+    local out = {}
+    if type(str) ~= "string" or str == "" then return out end
+    for token in string.gmatch(str, "[^,]+") do
+        local trimmed = token:match("^%s*(.-)%s*$")
+        if trimmed and trimmed ~= "" then
+            table.insert(out, trimmed)
+        end
+    end
+    return out
+end
+
+local function parsePadMembers(pad)
+    local ids = {}
+    if not pad then return ids end
+    local raw = pad:GetAttribute("Members") or ""
+    for _, tok in ipairs(splitCSV(raw)) do
+        local n = tonumber(tok)
+        if n then
+            table.insert(ids, n)
+        end
+    end
+    return ids
+end
+
+local function isUserInListAttr(pad, attrName, userId)
+    if not pad then return false end
+    local raw = pad:GetAttribute(attrName) or ""
+    local target = tostring(userId)
+    for _, tok in ipairs(splitCSV(raw)) do
+        if tok == target then
+            return true
+        end
+    end
+    return false
+end
+
+function F.IsPadEmpty(pad)
+    if not pad then return false end
+    local members = parsePadMembers(pad)
+    return #members == 0 and pad:GetAttribute("Teleporting") ~= true
+end
+
+function F.VerifyInPad(pad, requireLeader)
+    if not pad or not pad.Parent then return false, "Pad missing" end
+    if pad:GetAttribute("Teleporting") == true then return false, "Pad teleporting" end
+    if LocalPlayer:GetAttribute("Teleporting") == true then return false, "Player teleporting" end
+
+    local padIdx = LocalPlayer:GetAttribute("PadIndex")
+    if padIdx == nil then
+        return false, "PadIndex is nil"
+    end
+    local modelIdx = pad:GetAttribute("PadIndex")
+    if modelIdx ~= nil and padIdx ~= modelIdx then
+        return false, "PadIndex mismatch"
+    end
+
+    local members = parsePadMembers(pad)
+    if #members == 0 then
+        return false, "Elevator Members empty"
+    end
+    if not table.find(members, LocalPlayer.UserId) then
+        return false, "LocalPlayer not in Members"
+    end
+
+    if requireLeader then
+        local leaderId = pad:GetAttribute("LeaderId")
+        if leaderId ~= LocalPlayer.UserId then
+            return false, "Not pad Leader"
+        end
+    end
+
+    return true, nil
+end
+
+function F.FindCurrentPad()
+    local lobby = workspace:FindFirstChild("Lobby")
+    local pads = lobby and lobby:FindFirstChild("Pads")
+    if not pads then return nil end
+
+    local myPadIdx = LocalPlayer:GetAttribute("PadIndex")
+    for _, child in ipairs(pads:GetChildren()) do
+        if child:IsA("Model") then
+            if isUserInListAttr(child, "Members", LocalPlayer.UserId) then
+                return child
+            end
+            if myPadIdx ~= nil and child:GetAttribute("PadIndex") == myPadIdx then
+                return child
+            end
+        end
+    end
+    return nil
+end
+
+function F.IsInsidePadZone(pad, pos)
+    local zone = pad and pad:FindFirstChild("Zone")
+    if not (zone and zone:IsA("BasePart") and pos) then return false end
+    local localPos = zone.CFrame:PointToObjectSpace(pos)
+    local half = zone.Size * 0.5
+    return math.abs(localPos.X) <= half.X and math.abs(localPos.Y) <= (half.Y + 2.5) and math.abs(localPos.Z) <= half.Z
+end
+
+function F.SelectTargetPad()
+    local existing = F.FindCurrentPad()
+    if existing then
+        return existing, true
+    end
+
+    local lobby = workspace:FindFirstChild("Lobby")
+    local padsFolder = lobby and lobby:FindFirstChild("Pads")
+    if not padsFolder then return nil, false end
+
+    local emptyPads = {}
+    local joinablePads = {}
+    local myId = LocalPlayer.UserId
+
+    for _, child in ipairs(padsFolder:GetChildren()) do
+        if child:IsA("Model") and child:FindFirstChild("Zone") then
+            local teleporting = child:GetAttribute("Teleporting") == true
+            local kicked = isUserInListAttr(child, "Kicked", myId)
+            if not teleporting and not kicked then
+                local members = parsePadMembers(child)
+                local maxP = child:GetAttribute("MaxPlayers") or State.LobbyConstants.MAX_PARTY
+                if #members == 0 then
+                    table.insert(emptyPads, child)
+                elseif not Config.SoloOnly and #members < maxP and child:GetAttribute("Phase") == "Ready" then
+                    local friendsOnly = child:GetAttribute("FriendsOnly") == true
+                    local leaderId = child:GetAttribute("LeaderId")
+                    local okFriend = true
+                    if friendsOnly and leaderId and leaderId ~= 0 and leaderId ~= myId then
+                        local okF, resF = pcall(LocalPlayer.IsFriendsWith, LocalPlayer, leaderId)
+                        okFriend = okF and resF == true
+                    end
+                    if okFriend then
+                        table.insert(joinablePads, child)
+                    end
+                end
+            end
+        end
+    end
+
+    if #emptyPads > 0 then
+        table.sort(emptyPads, function(a, b) return a.Name < b.Name end)
+        if Config.HumanizeTiming and #emptyPads > 1 then
+            return emptyPads[RNG:NextInteger(1, #emptyPads)], false
+        end
+        return emptyPads[1], false
+    end
+
+    if not Config.SoloOnly and #joinablePads > 0 then
+        table.sort(joinablePads, function(a, b) return a.Name < b.Name end)
+        return joinablePads[1], false
+    end
+
+    return nil, false
+end
+
+function F.WalkToPadZone(pad, timeoutSec)
+    local zone = pad and pad:FindFirstChild("Zone")
+    if not (zone and zone:IsA("BasePart")) then
+        return false, "Pad Zone missing"
+    end
+
+    local char = State.CurrentCharacter or LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not (hrp and hum and hum.Health > 0) then
+        return false, "Character not ready"
+    end
+
+    if F.IsInsidePadZone(pad, hrp.Position) then
+        return true, nil
+    end
+
+    local halfX = math.max(0.5, zone.Size.X * 0.35)
+    local halfZ = math.max(0.5, zone.Size.Z * 0.35)
+    local offX = Config.HumanizeTiming and randFloat(-halfX, halfX) or 0
+    local offZ = Config.HumanizeTiming and randFloat(-halfZ, halfZ) or 0
+    local targetPos = (zone.CFrame * CFrame.new(offX, 0, offZ)).Position
+
+    local deadline = os.clock() + (timeoutSec or 18.0)
+    local lastPos = hrp.Position
+    local lastMoveAt = os.clock()
+    local nextReissueAt = 0
+
+    while Controller.Running and os.clock() < deadline do
+        char = State.CurrentCharacter or LocalPlayer.Character
+        hrp = char and char:FindFirstChild("HumanoidRootPart")
+        hum = char and char:FindFirstChildOfClass("Humanoid")
+        if not (hrp and hum and hum.Health > 0) then
+            return false, "Character lost"
+        end
+        if pad:GetAttribute("Teleporting") == true or LocalPlayer:GetAttribute("Teleporting") == true then
+            return false, "Teleporting started"
+        end
+        if Config.SoloOnly and not F.IsPadEmpty(pad) and not isUserInListAttr(pad, "Members", LocalPlayer.UserId) then
+            pcall(hum.MoveTo, hum, hrp.Position)
+            return false, "Pad claimed by someone else"
+        end
+        if F.IsInsidePadZone(pad, hrp.Position) then
+            pcall(hum.MoveTo, hum, hrp.Position)
+            return true, nil
+        end
+
+        local now = os.clock()
+        if now >= nextReissueAt then
+            pcall(hum.MoveTo, hum, targetPos)
+            nextReissueAt = now + randFloat(0.28, 0.45)
+        end
+
+        if (hrp.Position - lastPos).Magnitude > 0.45 then
+            lastPos = hrp.Position
+            lastMoveAt = now
+        elseif now - lastMoveAt >= 0.50 then
+            hum.Jump = true
+            lastMoveAt = now
+            pcall(hum.MoveTo, hum, targetPos)
+        end
+
+        task.wait(0.10)
+    end
+
+    return false, "Walk timeout"
+end
+
+function F.WaitForPadClaim(pad, maxWaitSec)
+    local deadline = os.clock() + (maxWaitSec or 4.0)
+    while Controller.Running and os.clock() < deadline do
+        local ok, _ = F.VerifyInPad(pad, false)
+        if ok then
+            return true
+        end
+        task.wait(0.10)
+    end
+    return F.VerifyInPad(pad, false)
+end
+
+function F.LeavePad(pad)
+    F.SetStatus("Leaving pad...")
+    local ok, res = F.InvokeParty("Leave", nil)
+    local char = State.CurrentCharacter or LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if hum and hrp and pad and F.IsInsidePadZone(pad, hrp.Position) then
+        local zone = pad:FindFirstChild("Zone")
+        if zone and zone:IsA("BasePart") then
+            local away = (hrp.Position - zone.Position)
+            local flat = Vector3.new(away.X, 0, away.Z)
+            local dir = flat.Magnitude > 0.2 and flat.Unit or zone.CFrame.LookVector
+            pcall(hum.MoveTo, hum, hrp.Position + dir * 9)
+        end
+    end
+    State.ActivePad = nil
+    State.ConfiguredForPad = nil
+    return ok and res == true
+end
+
+function F.ConfigureAndStartPad(pad, autoStart)
+    if not pad then return false, "No pad" end
+
+    local inPad, reason = F.VerifyInPad(pad, false)
+    if not inPad then
+        return false, reason
+    end
+
+    local leaderId = pad:GetAttribute("LeaderId")
+    if leaderId ~= LocalPlayer.UserId then
+        if Config.SoloOnly then
+            F.Log("Another player claimed pad leader; leaving")
+            F.LeavePad(pad)
+            return false, "Pad sniped"
+        end
+        F.SetStatus("In pad as member (waiting)")
+        return true, nil
+    end
+
+    local minReqDelay = math.max((State.LobbyConstants.REQUEST_COOLDOWN or 0.2) + 0.08, 0.28)
+    local function paceWait()
+        task.wait(hDelay(0.35, 0.65, minReqDelay))
+    end
+
+    local function guardStep()
+        if not Controller.Running then return false, "Unloaded" end
+        local okV, whyV = F.VerifyInPad(pad, true)
+        if not okV then return false, whyV end
+        return true, nil
+    end
+
+    F.RefreshMatchConfig(false)
+    F.SanitizeSelectionAgainstMatchConfig()
+
+    -- 1. MaxPlayers (1 if SoloOnly)
+    local desiredMax = Config.SoloOnly and 1 or math.clamp(Config.MaxPlayers, 1, State.LobbyConstants.MAX_PARTY)
+    local curMax = pad:GetAttribute("MaxPlayers") or State.LobbyConstants.MAX_PARTY
+    if curMax ~= desiredMax then
+        local okG, whyG = guardStep()
+        if not okG then return false, whyG end
+        F.SetStatus("Setting MaxPlayers=" .. tostring(desiredMax))
+        local ok, res, err = F.InvokeParty("SetMaxPlayers", desiredMax)
+        if not ok or res == false then
+            F.Log("SetMaxPlayers note: " .. tostring(err))
+        end
+        paceWait()
+    end
+
+    -- 2. FriendsOnly
+    local curFriends = pad:GetAttribute("FriendsOnly") == true
+    local desiredFriends = Config.FriendsOnly == true
+    if curFriends ~= desiredFriends then
+        local okG, whyG = guardStep()
+        if not okG then return false, whyG end
+        F.SetStatus("Toggling FriendsOnly")
+        F.InvokeParty("ToggleFriendsOnly", nil)
+        paceWait()
+    end
+
+    -- 3. Navigate back if pad was previously in another phase with different Map/Difficulty
+    local phase = pad:GetAttribute("Phase") or "Idle"
+    local curMap = pad:GetAttribute("Map")
+    local curDiff = pad:GetAttribute("Difficulty")
+
+    if phase == "Modifiers" and curMap ~= Config.SelectedMap then
+        local okG, whyG = guardStep()
+        if not okG then return false, whyG end
+        F.InvokeParty("BackToDifficulty", nil)
+        paceWait()
+        phase = pad:GetAttribute("Phase") or "Difficulty"
+    end
+    if phase == "Difficulty" and curMap ~= Config.SelectedMap then
+        local okG, whyG = guardStep()
+        if not okG then return false, whyG end
+        F.InvokeParty("BackToMap", nil)
+        paceWait()
+        phase = pad:GetAttribute("Phase") or "Map"
+    end
+    if phase == "Modifiers" and curDiff ~= Config.SelectedDifficulty then
+        local okG, whyG = guardStep()
+        if not okG then return false, whyG end
+        F.InvokeParty("BackToDifficulty", nil)
+        paceWait()
+        phase = pad:GetAttribute("Phase") or "Difficulty"
+    end
+
+    -- 4. SetMap
+    phase = pad:GetAttribute("Phase") or "Idle"
+    if phase == "Idle" or phase == "Map" or pad:GetAttribute("Map") ~= Config.SelectedMap then
+        local okG, whyG = guardStep()
+        if not okG then return false, whyG end
+        F.SetStatus("Selecting map: " .. tostring(Config.SelectedMap))
+        local ok, res, err = F.InvokeParty("SetMap", Config.SelectedMap)
+        if not ok or res == false then
+            return false, "SetMap failed: " .. tostring(err)
+        end
+        paceWait()
+    end
+
+    -- 5. SetDifficulty
+    phase = pad:GetAttribute("Phase") or "Difficulty"
+    if phase == "Difficulty" or pad:GetAttribute("Difficulty") ~= Config.SelectedDifficulty then
+        local okG, whyG = guardStep()
+        if not okG then return false, whyG end
+        F.SetStatus("Selecting difficulty: " .. tostring(Config.SelectedDifficulty))
+        local ok, res, err = F.InvokeParty("SetDifficulty", Config.SelectedDifficulty)
+        if not ok or res == false then
+            return false, "SetDifficulty failed: " .. tostring(err)
+        end
+        paceWait()
+    end
+
+    -- 6. Modifiers sync
+    local currentMods = {}
+    for _, m in ipairs(splitCSV(pad:GetAttribute("Modifiers") or "")) do
+        currentMods[m] = true
+    end
+    local desiredMods = {}
+    for _, m in ipairs(Config.SelectedModifiers or {}) do
+        desiredMods[m] = true
+    end
+
+    for modId in pairs(currentMods) do
+        if not desiredMods[modId] then
+            local okG, whyG = guardStep()
+            if not okG then return false, whyG end
+            F.SetStatus("Removing modifier: " .. modId)
+            F.InvokeParty("ToggleModifier", modId)
+            paceWait()
+        end
+    end
+    for _, modId in ipairs(Config.SelectedModifiers or {}) do
+        if not currentMods[modId] then
+            local okG, whyG = guardStep()
+            if not okG then return false, whyG end
+            F.SetStatus("Adding modifier: " .. modId)
+            F.InvokeParty("ToggleModifier", modId)
+            paceWait()
+        end
+    end
+
+    -- 7. ConfirmModifiers -> Phase == "Ready"
+    if (pad:GetAttribute("Phase") or "") ~= "Ready" then
+        local okG, whyG = guardStep()
+        if not okG then return false, whyG end
+        F.SetStatus("Confirming modifiers...")
+        local ok, res, err = F.InvokeParty("ConfirmModifiers", nil)
+        if not ok or res == false then
+            return false, "ConfirmModifiers failed: " .. tostring(err)
+        end
+    end
+
+    -- Wait for Phase == "Ready" and re-verify elevator is NOT empty before Start
+    local readyDeadline = os.clock() + 3.0
+    while Controller.Running and os.clock() < readyDeadline do
+        if pad:GetAttribute("Phase") == "Ready" then
+            break
+        end
+        task.wait(0.10)
+    end
+
+    local okFinal, whyFinal = F.VerifyInPad(pad, true)
+    if not okFinal then
+        return false, "Pre-Start check failed: " .. tostring(whyFinal)
+    end
+    if pad:GetAttribute("Phase") ~= "Ready" then
+        return false, "Pad did not reach Ready phase"
+    end
+
+    State.ConfiguredForPad = pad
+
+    if autoStart then
+        task.wait(hDelay(0.45, 0.85, minReqDelay))
+        local okPreStart, whyPreStart = F.VerifyInPad(pad, true)
+        if not okPreStart then
+            return false, "Pre-Start verify failed: " .. tostring(whyPreStart)
+        end
+        F.ArmTeleportReload()
+        F.SetStatus("Starting match...")
+        F.Log(string.format("Starting %s (%s) on %s", Config.SelectedMap, Config.SelectedDifficulty, pad.Name))
+        local okS, resS, errS = F.InvokeParty("Start", nil)
+        if not okS or resS == false then
+            return false, "Start failed: " .. tostring(errS)
+        end
+        F.SetStatus("Teleporting to match...")
+    else
+        F.SetStatus("Pad ready (AutoStart OFF)")
+    end
+
+    return true, nil
+end
+
+function F.JoinAndConfigure(autoStart)
+    if State.BusyJoining then
+        return false, "Already joining"
+    end
+    if not F.IsLobbyPlace() then
+        return false, "Not in Lobby place"
+    end
+    if LocalPlayer:GetAttribute("TutorialStage") ~= nil then
+        return false, "Tutorial active"
+    end
+    if LocalPlayer:GetAttribute("Teleporting") == true then
+        return false, "Teleporting"
+    end
+
+    State.BusyJoining = true
+    local okAll, success, msg = pcall(function()
+        local pad, alreadyIn = F.SelectTargetPad()
+        if not pad then
+            return false, Config.SoloOnly and "No empty elevator pad found" or "No joinable elevator pad found"
+        end
+
+        State.ActivePad = pad
+        if not alreadyIn then
+            F.SetStatus("Walking to " .. pad.Name .. "...")
+            local walked, walkErr = F.WalkToPadZone(pad, 18.0)
+            if not walked then
+                return false, walkErr
+            end
+            task.wait(hDelay(0.45, 0.85, 0.25))
+        end
+
+        local claimed, claimErr = F.WaitForPadClaim(pad, 4.0)
+        if not claimed then
+            return false, claimErr or "Elevator empty after entering zone"
+        end
+
+        return F.ConfigureAndStartPad(pad, autoStart)
+    end)
+
+    State.BusyJoining = false
+    if not okAll then
+        return false, tostring(success)
+    end
+    return success, msg
+end
+
+-- ============================================================================
+-- 5. ANTI-AFK, IDLE NUDGE & MASTER LOOP
+-- ============================================================================
+local function performHumanIdleNudge()
+    if State.IdleNudgeBusy or State.BusyJoining then return end
+    if LocalPlayer:GetAttribute("PadIndex") ~= nil then return end
+    if LocalPlayer:GetAttribute("Teleporting") == true then return end
+
+    pcall(function()
+        local cam = workspace.CurrentCamera
+        if cam and cam.CameraType == Enum.CameraType.Custom then
+            local yaw = math.rad(randFloat(-4.0, 4.0))
+            local pitch = math.rad(randFloat(-1.5, 1.5))
+            cam.CFrame = cam.CFrame * CFrame.Angles(pitch, yaw, 0)
+        end
+    end)
+
+    if RNG:NextNumber(0, 1) <= 0.35 then
+        local char = State.CurrentCharacter or LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if hrp and hrp.Parent and hum and hum.Parent and hrp.AssemblyLinearVelocity.Magnitude < 1.0 then
+            State.IdleNudgeBusy = true
+            F.SpawnLoop(function()
+                local orig = hrp.Position
+                local ang = randFloat(0, math.pi * 2)
+                local dist = randFloat(1.2, 1.8)
+                local stepPos = Vector3.new(orig.X + math.cos(ang) * dist, orig.Y, orig.Z + math.sin(ang) * dist)
+                if not State.BusyJoining and LocalPlayer:GetAttribute("PadIndex") == nil and Controller.Running then
+                    pcall(hum.MoveTo, hum, stepPos)
+                    task.wait(randFloat(0.22, 0.38))
+                end
+                if not State.BusyJoining and LocalPlayer:GetAttribute("PadIndex") == nil and Controller.Running and hum and hum.Parent then
+                    pcall(hum.MoveTo, hum, orig)
+                    task.wait(randFloat(0.22, 0.38))
+                end
+                State.IdleNudgeBusy = false
+            end)
+        end
+    end
+end
+
+function F.StartMainLoops()
+    F.TrackConn(LocalPlayer.Idled:Connect(function()
+        if Controller.Running and Config.AntiAFK then
+            pcall(function()
+                S.VirtualUser:CaptureController()
+                S.VirtualUser:ClickButton2(Vector2.new())
+            end)
+        end
+    end))
+
+    F.SpawnLoop(function()
+        while Controller.Running do
+            local okLoop, errLoop = pcall(function()
+                local now = os.clock()
+
+                if Config.AntiAFK and now >= State.NextBackupAntiAFKAt then
+                    State.NextBackupAntiAFKAt = now + randFloat(60, 105)
+                    pcall(function()
+                        S.VirtualUser:CaptureController()
+                        S.VirtualUser:ClickButton2(Vector2.new())
+                    end)
+                end
+
+                if Config.HumanIdleNudge and now >= State.NextIdleNudgeAt then
+                    State.NextIdleNudgeAt = now + randFloat(25, 55)
+                    performHumanIdleNudge()
+                end
+
+                if now >= State.NextConfigSyncAt then
+                    State.NextConfigSyncAt = now + 2.0
+                    F.RefreshMatchConfig(false)
+                end
+
+                if F.IsLobbyPlace() and Config.AutoJoin and not State.BusyJoining then
+                    if LocalPlayer:GetAttribute("Teleporting") == true then
+                        F.SetStatus("Teleporting...")
+                    elseif LocalPlayer:GetAttribute("TutorialStage") ~= nil then
+                        F.SetStatus("Waiting: Tutorial active")
+                    else
+                        local curPad = F.FindCurrentPad()
+                        if curPad then
+                            State.ActivePad = curPad
+                            local okIn, _ = F.VerifyInPad(curPad, false)
+                            if okIn and State.ConfiguredForPad ~= curPad then
+                                F.SpawnLoop(function()
+                                    if State.BusyJoining then return end
+                                    State.BusyJoining = true
+                                    local okCfg, errCfg = F.ConfigureAndStartPad(curPad, Config.AutoStart)
+                                    State.BusyJoining = false
+                                    if not okCfg and errCfg then
+                                        F.Log("Pad cfg: " .. tostring(errCfg))
+                                        F.SetStatus(tostring(errCfg))
+                                    end
+                                end)
+                            end
+                        else
+                            State.ConfiguredForPad = nil
+                            State.ActivePad = nil
+                            if now >= State.NextRetryJoinAt then
+                                if not State.JoinTargetDelay then
+                                    State.JoinTargetDelay = Config.JoinDelay + (Config.HumanizeTiming and randFloat(0.4, 1.8) or 0)
+                                end
+                                local elapsed = now - State.LobbyBootAt
+                                local rem = State.JoinTargetDelay - elapsed
+                                if rem > 0 then
+                                    F.SetStatus(string.format("Auto-Join in %.1fs", rem))
+                                else
+                                    local char = State.CurrentCharacter or LocalPlayer.Character
+                                    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                                    local hum = char and char:FindFirstChildOfClass("Humanoid")
+                                    if hrp and hum and hum.Health > 0 then
+                                        local okJ, errJ = F.JoinAndConfigure(Config.AutoStart)
+                                        if not okJ then
+                                            F.Log("AutoJoin retry: " .. tostring(errJ))
+                                            F.SetStatus("Retry: " .. tostring(errJ))
+                                            State.NextRetryJoinAt = os.clock() + hDelay(3.0, 5.5, 2.5)
+                                        else
+                                            State.NextRetryJoinAt = os.clock() + 4.0
+                                        end
+                                    else
+                                        F.SetStatus("Waiting for character...")
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end)
+
+            if not okLoop then
+                F.Log("Loop err: " .. tostring(errLoop))
+            end
+            task.wait(0.20)
+        end
+    end)
+end
+
+-- ============================================================================
+-- 6. COMPACT DARK RESPONSIVE UI BUILDER
+-- ============================================================================
+local BASE_W, BASE_H = 520, 380
+local MIN_W, MIN_H = 260, 38
+
+local function makeCorner(parent, r)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, r or 6)
+    c.Parent = parent
+    return c
+end
+
+local function makeStroke(parent, col, thick)
+    local st = Instance.new("UIStroke")
+    st.Color = col or Theme.Stroke
+    st.Thickness = thick or 1
+    st.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    st.Parent = parent
+    return st
+end
+
+local function makePad(parent, l, r, t, b)
+    local p = Instance.new("UIPadding")
+    p.PaddingLeft, p.PaddingRight = UDim.new(0, l or 8), UDim.new(0, r or 8)
+    p.PaddingTop, p.PaddingBottom = UDim.new(0, t or 6), UDim.new(0, b or 6)
+    p.Parent = parent
+    return p
+end
+
+local function makeList(parent, pad)
+    local l = Instance.new("UIListLayout")
+    l.Padding = UDim.new(0, pad or 6)
+    l.SortOrder = Enum.SortOrder.LayoutOrder
+    l.Parent = parent
+    return l
+end
+
+local function bindButtonClick(btn, fn)
+    local lastFire = 0
+    local function fire()
+        local t = os.clock()
+        if t - lastFire < 0.08 then return end
+        lastFire = t
+        local ok, err = xpcall(fn, debug.traceback)
+        if not ok then
+            F.Log("Btn err: " .. tostring(err))
+        end
+    end
+    F.TrackConn(btn.MouseButton1Click:Connect(fire))
+    F.TrackConn(btn.Activated:Connect(fire))
+end
+
+local function randomGuiName()
+    local chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    local buf = {}
+    for i = 1, RNG:NextInteger(10, 14) do
+        local idx = RNG:NextInteger(1, #chars)
+        buf[i] = chars:sub(idx, idx)
+    end
+    return "UI_" .. table.concat(buf)
+end
+
+local function isLobbyHubGui(inst)
+    return inst and (inst:GetAttribute("__NTD2_LOBBY_UI") == true or inst.Name == "NTD2LobbyHub")
+end
+
+local function attachScreenGui(sg)
+    if type(gethui) == "function" then
+        local okH, hui = pcall(gethui)
+        if okH and typeof(hui) == "Instance" then
+            pcall(function()
+                for _, old in ipairs(hui:GetChildren()) do
+                    if isLobbyHubGui(old) then old:Destroy() end
+                end
+            end)
+            local setOk = pcall(function() sg.Parent = hui end)
+            if setOk and sg.Parent == hui then return end
+        end
+    end
+
+    local cgOk = pcall(function()
+        for _, old in ipairs(S.CoreGui:GetChildren()) do
+            if isLobbyHubGui(old) then old:Destroy() end
+        end
+        sg.Parent = S.CoreGui
+    end)
+    if cgOk and sg.Parent == S.CoreGui then return end
+
+    pcall(function()
+        local pg = LocalPlayer:WaitForChild("PlayerGui", 10)
+        if pg then
+            for _, old in ipairs(pg:GetChildren()) do
+                if isLobbyHubGui(old) then old:Destroy() end
+            end
+            sg.Parent = pg
+        end
+    end)
+end
+
+local UIHelpers = {}
+
+function UIHelpers.makeCard(parent, order, hdrTxt)
+    local card = Instance.new("Frame")
+    card.LayoutOrder = order
+    card.Size = UDim2.new(1, 0, 0, 0)
+    card.AutomaticSize = Enum.AutomaticSize.Y
+    card.BackgroundColor3 = Theme.Card
+    card.BorderSizePixel = 0
+    card.Parent = parent
+    makeCorner(card, 8)
+    makeStroke(card, Theme.Stroke, 1)
+    makePad(card, 10, 10, 8, 8)
+    makeList(card, 6)
+    if hdrTxt then
+        local h = Instance.new("TextLabel")
+        h.LayoutOrder = 0
+        h.Size = UDim2.new(1, 0, 0, 16)
+        h.BackgroundTransparency = 1
+        h.Font = Enum.Font.GothamBold
+        h.TextSize = 11
+        h.TextXAlignment = Enum.TextXAlignment.Left
+        h.TextColor3 = Theme.Accent
+        h.Text = string.upper(hdrTxt)
+        h.Parent = card
+    end
+    return card
+end
+
+function UIHelpers.makeRow(parent, order, h)
+    local r = Instance.new("Frame")
+    r.LayoutOrder = order
+    r.Size = UDim2.new(1, 0, 0, h or 24)
+    r.BackgroundTransparency = 1
+    r.Parent = parent
+    return r
+end
+
+function UIHelpers.addToggle(parent, order, labelTxt, key, onChange)
+    local row = UIHelpers.makeRow(parent, order, 24)
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -54, 1, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.Gotham
+    lbl.TextSize = 12
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextTruncate = Enum.TextTruncate.AtEnd
+    lbl.TextColor3 = Theme.Text
+    lbl.Text = labelTxt
+    lbl.Parent = row
+
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.fromOffset(48, 22)
+    btn.Position = UDim2.new(1, -48, 0.5, -11)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 10
+    btn.Parent = row
+    makeCorner(btn, 5)
+    local function refresh()
+        local v = Config[key] == true
+        btn.BackgroundColor3 = v and Theme.Green or Theme.Input
+        btn.Text = v and "ON" or "OFF"
+        btn.TextColor3 = v and Theme.Bg or Theme.SubText
+    end
+    refresh()
+    bindButtonClick(btn, function()
+        Config[key] = not Config[key]
+        F.SaveConfig()
+        refresh()
+        if onChange then onChange(Config[key]) end
+    end)
+    return refresh
+end
+
+function UIHelpers.addCycle(parent, order, labelTxt, key, options, onChange)
+    local row = UIHelpers.makeRow(parent, order, 24)
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(0.48, 0, 1, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.Gotham
+    lbl.TextSize = 12
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextTruncate = Enum.TextTruncate.AtEnd
+    lbl.TextColor3 = Theme.Text
+    lbl.Text = labelTxt
+    lbl.Parent = row
+
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0.50, 0, 0, 22)
+    btn.Position = UDim2.new(0.50, 0, 0.5, -11)
+    btn.BackgroundColor3 = Theme.Input
+    btn.Font = Enum.Font.GothamSemibold
+    btn.TextSize = 11
+    btn.TextColor3 = Theme.Accent
+    btn.Parent = row
+    makeCorner(btn, 5)
+    makeStroke(btn, Theme.Stroke, 1)
+    local function refresh()
+        local v = Config[key]
+        if key == "FPSCap" and type(v) == "number" then
+            btn.Text = v <= 0 and "Off" or (tostring(v) .. " FPS")
+        else
+            btn.Text = tostring(v)
+        end
+    end
+    refresh()
+    bindButtonClick(btn, function()
+        local idx = table.find(options, Config[key]) or 0
+        Config[key] = options[(idx % #options) + 1]
+        F.SaveConfig()
+        refresh()
+        if onChange then onChange(Config[key]) end
+    end)
+end
+
+function UIHelpers.addStepper(parent, order, labelTxt, key, stepVal, minVal, maxVal, fmt, onChange)
+    local row = UIHelpers.makeRow(parent, order, 24)
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(0.48, 0, 1, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.Gotham
+    lbl.TextSize = 12
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextTruncate = Enum.TextTruncate.AtEnd
+    lbl.TextColor3 = Theme.Text
+    lbl.Text = labelTxt
+    lbl.Parent = row
+
+    local valLbl = Instance.new("TextLabel")
+    valLbl.Size = UDim2.new(0.24, 0, 0, 22)
+    valLbl.Position = UDim2.new(0.63, 0, 0.5, -11)
+    valLbl.BackgroundColor3 = Theme.Input
+    valLbl.Font = Enum.Font.GothamBold
+    valLbl.TextSize = 11
+    valLbl.TextColor3 = Theme.Text
+    valLbl.Parent = row
+    makeCorner(valLbl, 5)
+    local function refresh()
+        valLbl.Text = string.format(fmt, Config[key])
+    end
+    refresh()
+
+    local function mk(x, txt, d)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.new(0.11, 0, 0, 22)
+        b.Position = UDim2.new(x, 0, 0.5, -11)
+        b.BackgroundColor3 = Theme.Input
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 12
+        b.TextColor3 = Theme.Text
+        b.Text = txt
+        b.Parent = row
+        makeCorner(b, 5)
+        bindButtonClick(b, function()
+            Config[key] = math.round(math.clamp(Config[key] + d, minVal, maxVal) * 100) / 100
+            F.SaveConfig()
+            refresh()
+            if onChange then onChange(Config[key]) end
+        end)
+    end
+    mk(0.50, "-", -stepVal)
+    mk(0.89, "+", stepVal)
+    return refresh
+end
+
+function UIHelpers.addButtonRow(parent, order, defs, height)
+    local row = UIHelpers.makeRow(parent, order, height or 25)
+    local n = #defs
+    local gap = 0.02
+    local w = (1 - gap * (n - 1)) / n
+    local out = {}
+    for i, d in ipairs(defs) do
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.new(w, 0, 1, 0)
+        b.Position = UDim2.new((i - 1) * (w + gap), 0, 0, 0)
+        b.BackgroundColor3 = d.Color or Theme.Input
+        b.Font = Enum.Font.GothamSemibold
+        b.TextSize = 11
+        b.TextColor3 = d.TextColor or Theme.Text
+        b.Text = d.Text
+        b.Parent = row
+        makeCorner(b, 5)
+        makeStroke(b, Theme.Stroke, 1)
+        bindButtonClick(b, d.Callback)
+        out[d.Key or i] = b
+    end
+    return out
+end
+
+local function buildLobbyTab(tabLobby)
+    local cardJoin = UIHelpers.makeCard(tabLobby, 1, "Auto-Join & Elevator Control")
+    UIHelpers.addToggle(cardJoin, 1, "Auto-Join Elevator", "AutoJoin", function(on)
+        if on then
+            State.JoinTargetDelay = Config.JoinDelay + (Config.HumanizeTiming and randFloat(0.4, 1.8) or 0)
+            State.NextRetryJoinAt = 0
+        end
+    end)
+    UIHelpers.addStepper(cardJoin, 2, "Join Delay", "JoinDelay", 1, 3, 30, "%ds", function(v)
+        State.JoinTargetDelay = v + (Config.HumanizeTiming and randFloat(0.4, 1.8) or 0)
+    end)
+    UI.RefreshSoloOnly = UIHelpers.addToggle(cardJoin, 3, "Solo Only (Empty Pad, 1p)", "SoloOnly", function(on)
+        if on then
+            Config.MaxPlayers = 1
+            F.SaveConfig()
+            if UI.RefreshMaxPlayers then UI.RefreshMaxPlayers() end
+        end
+    end)
+    UI.RefreshMaxPlayers = UIHelpers.addStepper(cardJoin, 4, "Max Players", "MaxPlayers", 1, 1, 6, "%d", function(v)
+        if v > 1 and Config.SoloOnly then
+            Config.SoloOnly = false
+            F.SaveConfig()
+            if UI.RefreshSoloOnly then UI.RefreshSoloOnly() end
+        end
+    end)
+    UIHelpers.addToggle(cardJoin, 5, "Friends Only", "FriendsOnly")
+    UIHelpers.addToggle(cardJoin, 6, "Auto-Start Match", "AutoStart")
+    UIHelpers.addButtonRow(cardJoin, 7, {
+        { Text = "Join & Start Now", Color = Theme.Green, TextColor = Theme.Bg, Callback = function()
+            F.SpawnLoop(function()
+                local ok, err = F.JoinAndConfigure(true)
+                if not ok and err then F.Log("Manual Start: " .. tostring(err)); F.SetStatus(tostring(err)) end
+            end)
+        end },
+        { Text = "Join Pad Only", Color = Theme.Accent, TextColor = Theme.Bg, Callback = function()
+            F.SpawnLoop(function()
+                local ok, err = F.JoinAndConfigure(false)
+                if not ok and err then F.Log("Manual Join: " .. tostring(err)); F.SetStatus(tostring(err)) end
+            end)
+        end },
+        { Text = "Leave Pad", Color = Theme.Red, TextColor = Theme.Text, Callback = function()
+            F.SpawnLoop(function()
+                F.LeavePad(State.ActivePad or F.FindCurrentPad())
+                F.SetStatus("Left pad")
+            end)
+        end },
+    }, 26)
+
+    -- Dynamic MatchConfig Card
+    local cardMatch = UIHelpers.makeCard(tabLobby, 2, "Match Selection (Dynamic MatchConfig)")
+
+    -- Map Dropdown Header Row
+    local mapRow = UIHelpers.makeRow(cardMatch, 1, 24)
+    local mapLbl = Instance.new("TextLabel")
+    mapLbl.Size = UDim2.new(0.32, 0, 1, 0)
+    mapLbl.BackgroundTransparency = 1
+    mapLbl.Font = Enum.Font.Gotham
+    mapLbl.TextSize = 12
+    mapLbl.TextXAlignment = Enum.TextXAlignment.Left
+    mapLbl.TextColor3 = Theme.Text
+    mapLbl.Text = "Map"
+    mapLbl.Parent = mapRow
+
+    local mapDropBtn = Instance.new("TextButton")
+    mapDropBtn.Size = UDim2.new(0.48, 0, 0, 22)
+    mapDropBtn.Position = UDim2.new(0.32, 0, 0.5, -11)
+    mapDropBtn.BackgroundColor3 = Theme.Input
+    mapDropBtn.Font = Enum.Font.GothamSemibold
+    mapDropBtn.TextSize = 11
+    mapDropBtn.TextColor3 = Theme.Accent
+    mapDropBtn.Text = Config.SelectedMap
+    mapDropBtn.Parent = mapRow
+    makeCorner(mapDropBtn, 5)
+    makeStroke(mapDropBtn, Theme.Stroke, 1)
+
+    local syncBtn = Instance.new("TextButton")
+    syncBtn.Size = UDim2.new(0.18, 0, 0, 22)
+    syncBtn.Position = UDim2.new(0.82, 0, 0.5, -11)
+    syncBtn.BackgroundColor3 = Theme.Input
+    syncBtn.Font = Enum.Font.GothamBold
+    syncBtn.TextSize = 10
+    syncBtn.TextColor3 = Theme.SubText
+    syncBtn.Text = "Sync"
+    syncBtn.Parent = mapRow
+    makeCorner(syncBtn, 5)
+    makeStroke(syncBtn, Theme.Stroke, 1)
+
+    local mapDropList = Instance.new("ScrollingFrame")
+    mapDropList.LayoutOrder = 2
+    mapDropList.Size = UDim2.new(1, 0, 0, 118)
+    mapDropList.BackgroundColor3 = Theme.Input
+    mapDropList.BorderSizePixel = 0
+    mapDropList.ScrollBarThickness = 4
+    mapDropList.ScrollingDirection = Enum.ScrollingDirection.Y
+    mapDropList.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    mapDropList.CanvasSize = UDim2.new(0, 0, 0, 0)
+    mapDropList.Visible = false
+    mapDropList.Parent = cardMatch
+    makeCorner(mapDropList, 6)
+    makeStroke(mapDropList, Theme.Stroke, 1)
+    makePad(mapDropList, 6, 6, 4, 4)
+    makeList(mapDropList, 4)
+
+    -- Difficulty Dropdown Header + Container
+    local diffRow = UIHelpers.makeRow(cardMatch, 3, 24)
+    local diffLbl = Instance.new("TextLabel")
+    diffLbl.Size = UDim2.new(0.32, 0, 1, 0)
+    diffLbl.BackgroundTransparency = 1
+    diffLbl.Font = Enum.Font.Gotham
+    diffLbl.TextSize = 12
+    diffLbl.TextXAlignment = Enum.TextXAlignment.Left
+    diffLbl.TextColor3 = Theme.Text
+    diffLbl.Text = "Difficulty"
+    diffLbl.Parent = diffRow
+
+    local diffDropBtn = Instance.new("TextButton")
+    diffDropBtn.Size = UDim2.new(0.68, 0, 0, 22)
+    diffDropBtn.Position = UDim2.new(0.32, 0, 0.5, -11)
+    diffDropBtn.BackgroundColor3 = Theme.Input
+    diffDropBtn.Font = Enum.Font.GothamSemibold
+    diffDropBtn.TextSize = 11
+    diffDropBtn.TextColor3 = Theme.Accent
+    diffDropBtn.Text = Config.SelectedDifficulty
+    diffDropBtn.Parent = diffRow
+    makeCorner(diffDropBtn, 5)
+    makeStroke(diffDropBtn, Theme.Stroke, 1)
+
+    local diffDropList = Instance.new("Frame")
+    diffDropList.LayoutOrder = 4
+    diffDropList.Size = UDim2.new(1, 0, 0, 0)
+    diffDropList.AutomaticSize = Enum.AutomaticSize.Y
+    diffDropList.BackgroundColor3 = Theme.Input
+    diffDropList.BorderSizePixel = 0
+    diffDropList.Visible = false
+    diffDropList.Parent = cardMatch
+    makeCorner(diffDropList, 6)
+    makeStroke(diffDropList, Theme.Stroke, 1)
+    makePad(diffDropList, 6, 6, 4, 4)
+    makeList(diffDropList, 4)
+
+    -- Modifiers Dynamic Container
+    local modHdr = Instance.new("TextLabel")
+    modHdr.LayoutOrder = 5
+    modHdr.Size = UDim2.new(1, 0, 0, 16)
+    modHdr.BackgroundTransparency = 1
+    modHdr.Font = Enum.Font.GothamSemibold
+    modHdr.TextSize = 11
+    modHdr.TextXAlignment = Enum.TextXAlignment.Left
+    modHdr.TextColor3 = Theme.SubText
+    modHdr.Text = "Modifiers (Auto-synced from MatchConfig)"
+    modHdr.Parent = cardMatch
+
+    local modGrid = Instance.new("Frame")
+    modGrid.LayoutOrder = 6
+    modGrid.Size = UDim2.new(1, 0, 0, 0)
+    modGrid.AutomaticSize = Enum.AutomaticSize.Y
+    modGrid.BackgroundTransparency = 1
+    modGrid.Parent = cardMatch
+    local gridLayout = Instance.new("UIGridLayout")
+    gridLayout.CellSize = UDim2.new(0.49, 0, 0, 24)
+    gridLayout.CellPadding = UDim2.new(0.02, 0, 0, 4)
+    gridLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    gridLayout.Parent = modGrid
+
+    bindButtonClick(mapDropBtn, function()
+        mapDropList.Visible = not mapDropList.Visible
+        if mapDropList.Visible then diffDropList.Visible = false end
+    end)
+
+    bindButtonClick(diffDropBtn, function()
+        diffDropList.Visible = not diffDropList.Visible
+        if diffDropList.Visible then mapDropList.Visible = false end
+    end)
+
+    local function clearChildrenKeepingLayout(container)
+        for _, ch in ipairs(container:GetChildren()) do
+            if not ch:IsA("UIListLayout") and not ch:IsA("UIGridLayout") and not ch:IsA("UIPadding") and not ch:IsA("UICorner") and not ch:IsA("UIStroke") then
+                ch:Destroy()
+            end
+        end
+    end
+
+    local function rebuildDynamicMatchUI()
+        F.SanitizeSelectionAgainstMatchConfig()
+
+        local maps = F.GetPickableMaps()
+        local selectedMapObj = nil
+        for _, m in ipairs(maps) do
+            if m.Id == Config.SelectedMap then
+                selectedMapObj = m
+                break
+            end
+        end
+        mapDropBtn.Text = selectedMapObj and string.format("%s (%s) v", selectedMapObj.DisplayName or selectedMapObj.Id, selectedMapObj.Rating or "-") or (Config.SelectedMap .. " v")
+
+        clearChildrenKeepingLayout(mapDropList)
+        for i, m in ipairs(maps) do
+            local active = (m.Id == Config.SelectedMap)
+            local b = Instance.new("TextButton")
+            b.LayoutOrder = i
+            b.Size = UDim2.new(1, 0, 0, 24)
+            b.BackgroundColor3 = active and Theme.Accent or Theme.Card
+            b.Font = Enum.Font.GothamSemibold
+            b.TextSize = 11
+            b.TextColor3 = active and Theme.Bg or Theme.Text
+            b.TextXAlignment = Enum.TextXAlignment.Left
+            b.Text = string.format("  %s  [%s]", m.DisplayName or m.Id, m.Rating or "-")
+            b.Parent = mapDropList
+            makeCorner(b, 5)
+            bindButtonClick(b, function()
+                Config.SelectedMap = m.Id
+                mapDropList.Visible = false
+                F.SanitizeSelectionAgainstMatchConfig()
+                F.SaveConfig()
+                rebuildDynamicMatchUI()
+                F.SetStatus("Map -> " .. Config.SelectedMap)
+            end)
+        end
+
+        local diffs = F.GetDifficultiesForMap(Config.SelectedMap)
+        local selectedDiffObj = nil
+        for _, d in ipairs(diffs) do
+            if d.Id == Config.SelectedDifficulty then
+                selectedDiffObj = d
+                break
+            end
+        end
+        diffDropBtn.Text = selectedDiffObj and string.format("%s (%dW) v", selectedDiffObj.DisplayName or selectedDiffObj.Id, tonumber(selectedDiffObj.MaxWaves) or 0) or (Config.SelectedDifficulty .. " v")
+
+        clearChildrenKeepingLayout(diffDropList)
+        for i, d in ipairs(diffs) do
+            local active = (d.Id == Config.SelectedDifficulty)
+            local b = Instance.new("TextButton")
+            b.LayoutOrder = i
+            b.Size = UDim2.new(1, 0, 0, 24)
+            b.BackgroundColor3 = active and Theme.Green or Theme.Card
+            b.Font = Enum.Font.GothamSemibold
+            b.TextSize = 11
+            b.TextColor3 = active and Theme.Bg or Theme.Text
+            b.TextXAlignment = Enum.TextXAlignment.Left
+            b.Text = string.format("  %s  (%d Waves)", d.DisplayName or d.Id, tonumber(d.MaxWaves) or 0)
+            b.Parent = diffDropList
+            makeCorner(b, 5)
+            bindButtonClick(b, function()
+                Config.SelectedDifficulty = d.Id
+                diffDropList.Visible = false
+                F.SaveConfig()
+                rebuildDynamicMatchUI()
+                F.SetStatus("Difficulty -> " .. Config.SelectedDifficulty)
+            end)
+        end
+
+        clearChildrenKeepingLayout(modGrid)
+        local mods = F.GetModifiersList()
+        local activeSet = {}
+        for _, id in ipairs(Config.SelectedModifiers or {}) do
+            activeSet[id] = true
+        end
+        if #mods == 0 then
+            modHdr.Text = "Modifiers (None found in MatchConfig)"
+        else
+            modHdr.Text = "Modifiers (" .. tostring(#Config.SelectedModifiers) .. " selected)"
+            for i, mod in ipairs(mods) do
+                local on = activeSet[mod.Id] == true
+                local bonusTxt = mod.Sandbox and "NONE" or string.format("+%d%%", math.floor((tonumber(mod.RewardBonus) or 0) * 100 + 0.5))
+                local b = Instance.new("TextButton")
+                b.LayoutOrder = i
+                b.BackgroundColor3 = on and Theme.Amber or Theme.Input
+                b.Font = Enum.Font.GothamBold
+                b.TextSize = 10
+                b.TextColor3 = on and Theme.Bg or Theme.SubText
+                b.TextTruncate = Enum.TextTruncate.AtEnd
+                b.Text = string.format("%s (%s)", mod.DisplayName or mod.Id, bonusTxt)
+                b.Parent = modGrid
+                makeCorner(b, 5)
+                makeStroke(b, Theme.Stroke, 1)
+                bindButtonClick(b, function()
+                    local idx = table.find(Config.SelectedModifiers, mod.Id)
+                    if idx then
+                        table.remove(Config.SelectedModifiers, idx)
+                    else
+                        table.insert(Config.SelectedModifiers, mod.Id)
+                    end
+                    F.SaveConfig()
+                    rebuildDynamicMatchUI()
+                end)
+            end
+        end
+    end
+
+    UI.RebuildDynamicMatchUI = rebuildDynamicMatchUI
+    bindButtonClick(syncBtn, function()
+        F.RefreshMatchConfig(true)
+        F.Log("Synced MatchConfig")
+    end)
+    rebuildDynamicMatchUI()
+end
+
+local function buildSafetyTab(tabSafety)
+    local cardStealth = UIHelpers.makeCard(tabSafety, 1, "Stealth, Anti-AFK & Loader")
+    UIHelpers.addToggle(cardStealth, 1, "Humanize Timing (Jitter)", "HumanizeTiming")
+    UIHelpers.addToggle(cardStealth, 2, "Anti-AFK (+ Backup Input)", "AntiAFK")
+    UIHelpers.addToggle(cardStealth, 3, "Human Idle Nudge", "HumanIdleNudge")
+    UIHelpers.addToggle(cardStealth, 4, "Auto-Execute on Teleport", "AutoExecuteOnTP", function(on)
+        F.SyncLoaderSettings(true)
+        if on then
+            F.ArmTeleportReload()
+        end
+    end)
+    UIHelpers.addCycle(cardStealth, 5, "FPS Cap", "FPSCap", { 0, 15, 24, 30, 60, 120, 144 }, function(val)
+        F.ApplyFPSCap(val)
+    end)
+
+    local cardTelemetry = UIHelpers.makeCard(tabSafety, 2, "Live Pad & Lobby Info")
+    local infoLbl = Instance.new("TextLabel")
+    infoLbl.LayoutOrder = 1
+    infoLbl.Size = UDim2.new(1, 0, 0, 56)
+    infoLbl.BackgroundTransparency = 1
+    infoLbl.Font = Enum.Font.Code
+    infoLbl.TextSize = 11
+    infoLbl.TextXAlignment = Enum.TextXAlignment.Left
+    infoLbl.TextYAlignment = Enum.TextYAlignment.Top
+    infoLbl.TextWrapped = true
+    infoLbl.TextColor3 = Theme.Text
+    infoLbl.Text = "Scanning pads..."
+    infoLbl.Parent = cardTelemetry
+    UI.InfoLabel = infoLbl
+
+    local cardLogs = UIHelpers.makeCard(tabSafety, 3, "Lobby Log")
+    UIHelpers.addButtonRow(cardLogs, 1, {
+        { Text = "Clear Log", Color = Theme.Input, Callback = function()
+            table.clear(State.Logs)
+            State.LogsDirty = true
+            if UI.LogLabel then UI.LogLabel.Text = "" end
+        end },
+    }, 22)
+
+    local logScroll = Instance.new("ScrollingFrame")
+    logScroll.LayoutOrder = 2
+    logScroll.Size = UDim2.new(1, 0, 0, 110)
+    logScroll.BackgroundColor3 = Theme.Input
+    logScroll.BorderSizePixel = 0
+    logScroll.ScrollBarThickness = 5
+    logScroll.ScrollingDirection = Enum.ScrollingDirection.Y
+    logScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    logScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    logScroll.Parent = cardLogs
+    makeCorner(logScroll, 6)
+    makePad(logScroll, 6, 8, 4, 4)
+    makeList(logScroll, 2)
+
+    local logLbl = Instance.new("TextLabel")
+    logLbl.LayoutOrder = 1
+    logLbl.Size = UDim2.new(1, -8, 0, 0)
+    logLbl.AutomaticSize = Enum.AutomaticSize.Y
+    logLbl.BackgroundTransparency = 1
+    logLbl.Font = Enum.Font.Code
+    logLbl.TextSize = 10
+    logLbl.TextXAlignment = Enum.TextXAlignment.Left
+    logLbl.TextYAlignment = Enum.TextYAlignment.Top
+    logLbl.TextWrapped = true
+    logLbl.TextColor3 = Theme.SubText
+    logLbl.Text = table.concat(State.Logs, "\n")
+    logLbl.Parent = logScroll
+    UI.LogLabel = logLbl
+end
+
+function F.BuildUI()
+    local sg = Instance.new("ScreenGui")
+    sg.Name = randomGuiName()
+    sg:SetAttribute("__NTD2_LOBBY_UI", true)
+    sg.ResetOnSpawn = false
+    sg.IgnoreGuiInset = true
+    sg.DisplayOrder = 999
+    sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    attachScreenGui(sg)
+    UI.ScreenGui = sg
+
+    local main = Instance.new("Frame")
+    main.Size = UDim2.fromOffset(BASE_W, BASE_H)
+    main.Position = UDim2.fromOffset(30, 80)
+    main.BackgroundColor3 = Theme.Bg
+    main.BorderSizePixel = 0
+    main.Active = true
+    main.ClipsDescendants = true
+    main.Parent = sg
+    makeCorner(main, 10)
+    makeStroke(main, Theme.Stroke, 1.2)
+
+    local uiScale = Instance.new("UIScale")
+    uiScale.Scale = 1
+    uiScale.Parent = main
+
+    local top = Instance.new("Frame")
+    top.Size = UDim2.new(1, 0, 0, 38)
+    top.BackgroundColor3 = Theme.Sidebar
+    top.BorderSizePixel = 0
+    top.Active = true
+    top.Parent = main
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(0, 145, 1, 0)
+    title.Position = UDim2.fromOffset(12, 0)
+    title.BackgroundTransparency = 1
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 13
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.TextColor3 = Theme.Text
+    title.Text = "NTD 2 // LOBBY"
+    title.Parent = top
+
+    local topPill = Instance.new("TextLabel")
+    topPill.Size = UDim2.new(1, -285, 0, 22)
+    topPill.Position = UDim2.new(0, 155, 0.5, -11)
+    topPill.BackgroundColor3 = Theme.Input
+    topPill.Font = Enum.Font.Code
+    topPill.TextSize = 11
+    topPill.TextColor3 = Theme.Accent
+    topPill.Text = "Pad - | Idle | 0/1"
+    topPill.Parent = top
+    makeCorner(topPill, 5)
+    UI.TopPill = topPill
+
+    local body = Instance.new("Frame")
+    body.Size = UDim2.new(1, 0, 1, -64)
+    body.Position = UDim2.fromOffset(0, 38)
+    body.BackgroundTransparency = 1
+    body.Parent = main
+
+    local statusBar = Instance.new("Frame")
+    statusBar.Size = UDim2.new(1, 0, 0, 26)
+    statusBar.Position = UDim2.new(0, 0, 1, -26)
+    statusBar.BackgroundColor3 = Theme.Sidebar
+    statusBar.BorderSizePixel = 0
+    statusBar.Active = true
+    statusBar.Parent = main
+
+    local statusLbl = Instance.new("TextLabel")
+    statusLbl.Size = UDim2.new(1, -16, 1, 0)
+    statusLbl.Position = UDim2.fromOffset(10, 0)
+    statusLbl.BackgroundTransparency = 1
+    statusLbl.Font = Enum.Font.Code
+    statusLbl.TextSize = 11
+    statusLbl.TextXAlignment = Enum.TextXAlignment.Left
+    statusLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    statusLbl.TextColor3 = Theme.SubText
+    statusLbl.Text = "Initializing..."
+    statusLbl.Parent = statusBar
+    UI.StatusLabel = statusLbl
+
+    local minimized = false
+    local function getLayoutBounds()
+        local cam = workspace.CurrentCamera
+        local vp = (cam and cam.ViewportSize) or Vector2.new(1280, 720)
+        if sg.AbsoluteSize.X >= 100 and sg.AbsoluteSize.Y >= 100 then return sg.AbsoluteSize end
+        if vp.X >= 100 and vp.Y >= 100 then return vp end
+        return Vector2.new(1280, 720)
+    end
+
+    local function clampPos(rx, ry)
+        local cSize = getLayoutBounds()
+        local w = (minimized and MIN_W or BASE_W) * uiScale.Scale
+        local h = (minimized and MIN_H or BASE_H) * uiScale.Scale
+        return math.clamp(rx, 0, math.max(0, cSize.X - math.min(w, cSize.X))),
+               math.clamp(ry, 36, math.max(36, cSize.Y - math.min(h, cSize.Y)))
+    end
+
+    local function updateScale(centerFirst)
+        local cSize = getLayoutBounds()
+        local availW = math.max(220, cSize.X - 16)
+        local availH = math.max(160, cSize.Y - 48)
+        uiScale.Scale = math.clamp(math.min(1, availW / BASE_W, availH / BASE_H), 0.35, 1)
+        if centerFirst then
+            local fx, fy = clampPos(math.floor((cSize.X - BASE_W * uiScale.Scale) * 0.5), math.floor((cSize.Y - BASE_H * uiScale.Scale) * 0.5))
+            main.Position = UDim2.fromOffset(fx, fy)
+        else
+            local fx, fy = clampPos(main.Position.X.Offset, main.Position.Y.Offset)
+            main.Position = UDim2.fromOffset(fx, fy)
+        end
+    end
+
+    F.TrackConn(sg:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() updateScale(false) end))
+
+    local function topBtn(txt, xOff, w, bgCol, onClick)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.fromOffset(w, 24)
+        b.Position = UDim2.new(1, xOff, 0.5, -12)
+        b.BackgroundColor3 = bgCol
+        b.Font = Enum.Font.GothamSemibold
+        b.TextSize = 11
+        b.TextColor3 = Theme.Text
+        b.Text = txt
+        b.ZIndex = 12
+        b.Parent = top
+        makeCorner(b, 5)
+        bindButtonClick(b, onClick)
+        return b
+    end
+
+    topBtn("Unload", -60, 52, Theme.Red, function() Controller:Unload() end)
+    local minBtn
+    minBtn = topBtn("Min", -116, 48, Theme.Card, function()
+        minimized = not minimized
+        body.Visible = not minimized
+        statusBar.Visible = not minimized
+        topPill.Visible = not minimized
+        minBtn.Text = minimized and "Open" or "Min"
+        main.Size = UDim2.fromOffset(minimized and MIN_W or BASE_W, minimized and MIN_H or BASE_H)
+        updateScale(false)
+    end)
+
+    local dragInp, dragStart, startPos = nil, nil, nil
+    local function bindDrag(obj)
+        F.TrackConn(obj.InputBegan:Connect(function(inp)
+            if dragInp then return end
+            if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+                dragInp = inp
+                dragStart = inp.Position
+                startPos = main.Position
+            end
+        end))
+    end
+    bindDrag(top)
+    bindDrag(statusBar)
+
+    F.TrackConn(S.UserInputService.InputChanged:Connect(function(inp)
+        if not dragInp then return end
+        local isMouse = dragInp.UserInputType == Enum.UserInputType.MouseButton1 and inp.UserInputType == Enum.UserInputType.MouseMovement
+        local isTouch = dragInp.UserInputType == Enum.UserInputType.Touch and inp == dragInp
+        if isMouse or isTouch then
+            local d = inp.Position - dragStart
+            local fx, fy = clampPos(startPos.X.Offset + d.X, startPos.Y.Offset + d.Y)
+            main.Position = UDim2.fromOffset(fx, fy)
+        end
+    end))
+    F.TrackConn(S.UserInputService.InputEnded:Connect(function(inp)
+        if not dragInp then return end
+        if inp == dragInp or (dragInp.UserInputType == Enum.UserInputType.MouseButton1 and inp.UserInputType == Enum.UserInputType.MouseButton1) then
+            dragInp = nil
+        end
+    end))
+    F.TrackConn(S.UserInputService.InputBegan:Connect(function(inp, gp)
+        if not gp and (inp.KeyCode == Enum.KeyCode.RightControl or inp.KeyCode == Enum.KeyCode.Insert) then
+            main.Visible = not main.Visible
+        end
+    end))
+
+    local side = Instance.new("Frame")
+    side.Size = UDim2.new(0, 92, 1, 0)
+    side.BackgroundColor3 = Theme.Sidebar
+    side.BorderSizePixel = 0
+    side.Active = true
+    side.Parent = body
+    makePad(side, 8, 8, 8, 8)
+    makeList(side, 6)
+    bindDrag(side)
+
+    local content = Instance.new("Frame")
+    content.Size = UDim2.new(1, -92, 1, 0)
+    content.Position = UDim2.fromOffset(92, 0)
+    content.BackgroundTransparency = 1
+    content.Parent = body
+
+    local tabs, tabBtns = {}, {}
+    local function selectTab(name)
+        for k, p in pairs(tabs) do p.Visible = (k == name) end
+        for k, b in pairs(tabBtns) do
+            local act = (k == name)
+            b.BackgroundColor3 = act and Theme.Accent or Theme.Card
+            b.TextColor3 = act and Theme.Bg or Theme.Text
+        end
+    end
+
+    local function createTab(name, order)
+        local btn = Instance.new("TextButton")
+        btn.LayoutOrder = order
+        btn.Size = UDim2.new(1, 0, 0, 32)
+        btn.BackgroundColor3 = Theme.Card
+        btn.Font = Enum.Font.GothamBold
+        btn.TextSize = 11
+        btn.TextColor3 = Theme.Text
+        btn.Text = name
+        btn.Parent = side
+        makeCorner(btn, 6)
+        tabBtns[name] = btn
+
+        local page = Instance.new("ScrollingFrame")
+        page.Size = UDim2.fromScale(1, 1)
+        page.BackgroundTransparency = 1
+        page.BorderSizePixel = 0
+        page.ScrollBarThickness = 5
+        page.ScrollingDirection = Enum.ScrollingDirection.Y
+        page.ElasticBehavior = Enum.ElasticBehavior.WhenScrollable
+        page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+        page.CanvasSize = UDim2.new(0, 0, 0, 0)
+        page.Visible = false
+        page.Parent = content
+        makePad(page, 10, 12, 8, 8)
+        makeList(page, 8)
+        tabs[name] = page
+        bindButtonClick(btn, function() selectTab(name) end)
+        return page
+    end
+
+    buildLobbyTab(createTab("Lobby", 1))
+    buildSafetyTab(createTab("Safety", 2))
+
+    selectTab("Lobby")
+    updateScale(true)
+end
+
+function F.StartUILoop()
+    F.SpawnLoop(function()
+        while Controller.Running do
+            pcall(function()
+                local curPad = F.FindCurrentPad() or State.ActivePad
+                local padName = curPad and curPad.Name or "-"
+                local padPhase = (curPad and tostring(curPad:GetAttribute("Phase") or "Idle")) or "-"
+                local members = curPad and parsePadMembers(curPad) or {}
+                local maxP = (curPad and (curPad:GetAttribute("MaxPlayers") or State.LobbyConstants.MAX_PARTY)) or Config.MaxPlayers
+
+                if UI.TopPill then
+                    UI.TopPill.Text = string.format("%s | %s | %d/%d", padName, padPhase, #members, maxP)
+                end
+                if UI.StatusLabel then
+                    UI.StatusLabel.Text = string.format("%s (%s) | %s", Config.SelectedMap, Config.SelectedDifficulty, State.LastStatus)
+                end
+                if UI.InfoLabel then
+                    local padsFolder = workspace:FindFirstChild("Lobby") and workspace.Lobby:FindFirstChild("Pads")
+                    local emptyCount, totalCount = 0, 0
+                    if padsFolder then
+                        for _, ch in ipairs(padsFolder:GetChildren()) do
+                            if ch:IsA("Model") and ch:FindFirstChild("Zone") then
+                                totalCount = totalCount + 1
+                                if F.IsPadEmpty(ch) then emptyCount = emptyCount + 1 end
+                            end
+                        end
+                    end
+                    UI.InfoLabel.Text = string.format(
+                        "PlaceId: %d | Empty Pads: %d/%d\nPadIndex: %s | LeaderId: %s | Teleporting: %s\nSelected: %s / %s | Mods: %d",
+                        game.PlaceId, emptyCount, totalCount,
+                        tostring(LocalPlayer:GetAttribute("PadIndex")),
+                        tostring(curPad and curPad:GetAttribute("LeaderId") or "-"),
+                        tostring(LocalPlayer:GetAttribute("Teleporting") == true),
+                        Config.SelectedMap, Config.SelectedDifficulty, #(Config.SelectedModifiers or {})
+                    )
+                end
+                if State.LogsDirty and UI.LogLabel then
+                    State.LogsDirty = false
+                    UI.LogLabel.Text = table.concat(State.Logs, "\n")
+                end
+            end)
+            task.wait(0.25)
+        end
+    end)
+end
+
+-- ============================================================================
+-- 7. UNLOAD & BOOTSTRAP
+-- ============================================================================
+function Controller:Unload()
+    if not self.Running then return end
+    self.Running = false
+    State.BusyJoining = false
+    State.PartyBusy = false
+    State.IdleNudgeBusy = false
+
+    pcall(function()
+        local char = State.CurrentCharacter or LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if hum and hrp then
+            hum:MoveTo(hrp.Position)
+        end
+    end)
+
+    local curThread = coroutine.running()
+    for _, th in ipairs(self.Threads) do
+        if th ~= curThread then
+            pcall(task.cancel, th)
+        end
+    end
+    table.clear(self.Threads)
+
+    for _, conn in ipairs(self.Connections) do
+        pcall(function() conn:Disconnect() end)
+    end
+    table.clear(self.Connections)
+
+    if UI.ScreenGui then
+        pcall(function() UI.ScreenGui:Destroy() end)
+        UI.ScreenGui = nil
+    end
+
+    if ENV.NTD2LobbyHub == self then
+        ENV.NTD2LobbyHub = nil
+    end
+end
+
+F.Log("NTD 2 Lobby Hub Initializing...")
+F.ApplyFPSCap(Config.FPSCap)
+F.BindKickLogger()
+F.RefreshMatchConfig(false)
+F.BuildUI()
+F.StartUILoop()
+
+if ENV.__NTD2_LOBBY_SEQ ~= mySeq or not Controller.Running then
+    return
+end
+
+if F.IsLobbyPlace() and F.BindRemotes() then
+    F.RefreshMatchConfig(true)
+    F.ArmTeleportReload()
+    F.StartMainLoops()
+    F.SetStatus("Ready")
+else
+    F.SetStatus("Lobby Remotes Missing (Lobby Place Required)")
+    F.Log("Failed to bind Lobby remotes or not in Lobby place")
+end
