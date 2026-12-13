@@ -2110,12 +2110,18 @@ local function flushNearCoins(coinCollect, hrpPos, remoteOnly, claimRange, now)
 
     local batch = {}
     local totalCount = 0
+    local rangeSq = claimRange * claimRange
     for i = #State.PendingCoins, 1, -1 do
         local item = State.PendingCoins[i]
         if now - item.ReadyAt > 28 then
             table.remove(State.PendingCoins, i)
         elseif now >= item.ReadyAt then
-            local isNear = remoteOnly or (not item.Pos) or (hrpPos and (item.Pos - hrpPos).Magnitude <= claimRange)
+            local isNear = remoteOnly or (not item.Pos)
+            if not isNear and hrpPos then
+                local dx = item.Pos.X - hrpPos.X
+                local dz = item.Pos.Z - hrpPos.Z
+                isNear = (dx * dx + dz * dz) <= rangeSq
+            end
             if isNear then
                 table.remove(State.PendingCoins, i)
                 table.insert(batch, item.Id)
@@ -2138,12 +2144,18 @@ local function collectNearPacedItems(queue, enabled, remote, isMaterial, hrpPos,
         return
     end
     if not remote then return end
+    local rangeSq = claimRange * claimRange
     for i = #queue, 1, -1 do
         local item = queue[i]
         if now - item.ReadyAt > 28 then
             table.remove(queue, i)
         elseif now >= item.ReadyAt then
-            local isNear = remoteOnly or (not item.Pos) or (hrpPos and (item.Pos - hrpPos).Magnitude <= claimRange)
+            local isNear = remoteOnly or (not item.Pos)
+            if not isNear and hrpPos then
+                local dx = item.Pos.X - hrpPos.X
+                local dz = item.Pos.Z - hrpPos.Z
+                isNear = (dx * dx + dz * dz) <= rangeSq
+            end
             if isNear then
                 table.remove(queue, i)
                 table.insert(outClaims, {
@@ -2196,20 +2208,21 @@ local function hasReadyDrop(now)
 end
 
 local function findNearestReadyDropPos(hrpPos, now)
-    local bestPos, bestD2 = nil, math.huge
+    local bestPos, bestD2, bestItem = nil, math.huge, nil
     local function scanQ(q, enabled)
         if not enabled then return end
         for i = #q, 1, -1 do
             local item = q[i]
             if now - item.ReadyAt > 28 then
                 table.remove(q, i)
-            elseif now >= item.ReadyAt and item.Pos then
+            elseif now >= item.ReadyAt and item.Pos and (not item.SkipUntil or now >= item.SkipUntil) then
                 local dx = item.Pos.X - hrpPos.X
                 local dz = item.Pos.Z - hrpPos.Z
                 local d2 = dx * dx + dz * dz
                 if d2 < bestD2 then
                     bestD2 = d2
                     bestPos = item.Pos
+                    bestItem = item
                 end
             end
         end
@@ -2217,7 +2230,7 @@ local function findNearestReadyDropPos(hrpPos, now)
     scanQ(State.PendingCoins, Config.AutoCollectCoins)
     scanQ(State.PendingGingerbreads, Config.AutoCollectGingerbreads)
     scanQ(State.PendingMaterials, Config.AutoCollectMaterials)
-    return bestPos, math.sqrt(bestD2)
+    return bestPos, math.sqrt(bestD2), bestItem
 end
 
 function F.StepDropSweep(now)
@@ -2239,8 +2252,8 @@ function F.StepDropSweep(now)
     local infMagnet = (rawRange == math.huge)
     local mode = Config.DropCollectMode
     local remoteOnly = (mode == "Remote Only (Unsafe)" or mode == "Remote Only") or infMagnet
-    -- In Walk (Legit), keep claim range tight (<= 5.5 studs) so we physically walk close to drops instead of sniping far away
-    local claimRange = remoteOnly and rawRange or math.clamp(rawRange * 0.55, 4.0, 5.5)
+    -- In Walk (Legit), walk close to drops (1.4-2.6 studs) and claim within 5.2-6.8 studs XZ so scattered coins still register
+    local claimRange = remoteOnly and rawRange or math.clamp(rawRange * 0.65, 5.2, 6.8)
 
     local coinCollect = State.Remotes.CoinCollect
     local gbCollect = State.Remotes.GingerbreadCollect
@@ -2388,20 +2401,23 @@ function F.StepDropSweep(now)
                 break
             end
 
-            local curRange = math.clamp(rawRange * 0.55, 4.0, 5.5)
-            local targetPos, dist = findNearestReadyDropPos(hrp.Position, curNow)
+            local curRange = math.clamp(rawRange * 0.65, 5.2, 6.8)
+            local targetPos, dist, targetItem = findNearestReadyDropPos(hrp.Position, curNow)
             if not targetPos then break end
 
-            if dist > curRange then
+            if dist > 2.6 then
                 movedAway = true
-                local stopDist = randFloat(1.8, 3.2)
+                local stopDist = randFloat(1.4, 2.6)
                 local okWalk = moveToTargetSmart(char, hrp, hum, targetPos, targetPos.Y - 0.5, "Walk (Legit)", function()
                     return not Controller.Running or Config.DropCollectMode ~= "Walk (Legit)" or F.IsEndPhase() or State.PresentBusy
                 end, stopDist)
                 if not okWalk then
+                    if targetItem then
+                        targetItem.SkipUntil = os.clock() + 4.5
+                    end
                     stuckMisses += 1
-                    if stuckMisses >= 2 then
-                        State.LastSweepClock = os.clock() + 1.5
+                    if stuckMisses >= 3 then
+                        State.LastSweepClock = os.clock() + 1.2
                         break
                     end
                 else
