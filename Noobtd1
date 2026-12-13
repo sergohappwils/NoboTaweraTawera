@@ -105,11 +105,6 @@ local DefaultConfig = {
     PresentMoveMode = "Walk (Legit)", -- "Walk (Legit)" | "Hybrid Glide (Unsafe)"
     DropCollectMode = "Walk (Legit)", -- "Walk (Legit)" | "TP + Remote (Unsafe)" | "Remote Only (Unsafe)"
 
-    -- Obstacles
-    AutoBuyObstacles = false,
-    ObstaclePriority = "Cheapest First", -- "Cheapest First" | "Closest To Path" | "Most Expensive"
-    MaxObstacleCost = 0,
-
     -- Stealth & Safety
     HumanizeTiming = true,
     PlacementJiggle = true,
@@ -122,7 +117,9 @@ local DefaultConfig = {
     SelectedMacro = "Default",
     AutoPlayMacro = false,
     TimingMode = "Wave + Cash", -- "Wave + Cash" | "Exact Timing" | "Cash Rush" | "From Macro"
+    CashRushDelay = 1.0,
     RecordAbilities = true,
+    RecordMovement = true,
     SmartAssist = true,
 }
 
@@ -175,6 +172,9 @@ local State = {
     SkipVoteKey = nil,
     SpeedVoteKey = nil,
     LastKickLogMsg = "",
+    LastUIErrMsg = "",
+    LastUIErrAt = 0,
+    UiReparented = false,
     SavedWalkSpeed = nil,
     Logs = {},
     LogsDirty = true,
@@ -189,8 +189,6 @@ local State = {
         NextSpeedVoteAt = 0,
         EndAction = 0,
         NextEndActionAt = 0,
-        Obstacle = 0,
-        NextObstacleAt = 0,
     },
     GroundRayParams = RaycastParams.new(),
     ActionBusy = false,
@@ -223,9 +221,13 @@ local MacroState = {
     RecordUnitCounter = 0,
     RecordUnits = {},
     TowerIdToUnitId = {},
+    RecordedClearedObstacles = {},
+    LastRecordedMovePos = nil,
     StepFailCount = 0,
     LastActionClock = 0,
     LastRecordedTime = 0,
+    LastRejectLog = "",
+    LastRejectLogAt = 0,
     PlaybackStepArrive = 0,
     LastStatus = "Idle",
 }
@@ -505,6 +507,7 @@ function F.LoadConfig()
 
     Config.FPSCap = math.clamp(math.floor(tonumber(Config.FPSCap) or 0), 0, 240)
     Config.MaxMatches = math.max(0, math.floor(tonumber(Config.MaxMatches) or 0))
+    Config.CashRushDelay = math.clamp(tonumber(Config.CashRushDelay) or 1.0, 0.0, 5.0)
     F.LoadLoaderSettings()
 end
 F.LoadConfig()
@@ -822,6 +825,7 @@ local function normalizePlacePacket(pkt)
         Level = (type(pkt[8]) == "number") and pkt[8] or 1,
         Upgrade = (type(pkt[9]) == "number") and pkt[9] or 1,
         Targeting = (type(pkt[10]) == "string") and pkt[10] or "First",
+        Variant = (type(pkt[14]) == "number") and pkt[14] or 0,
         Selling = false,
         StunUntil = 0,
         AbRunUntil = 0,
@@ -848,6 +852,7 @@ function F.SyncTowersFromRenderer()
                     Level = t.Level or 1,
                     Upgrade = t.Upgrade or 1,
                     Targeting = t.Targeting or "First",
+                    Variant = (type(t.Variant) == "number") and t.Variant or (t.Shiny == true and 1 or 0),
                     Selling = t.Selling == true,
                     StunUntil = (t.Stun and not t.Stun.Done) and (os.clock() + 1) or 0,
                     AbRunUntil = 0,
@@ -857,6 +862,7 @@ function F.SyncTowersFromRenderer()
                 existing.Upgrade = t.Upgrade or existing.Upgrade
                 existing.Targeting = t.Targeting or existing.Targeting
                 existing.Selling = t.Selling == true
+                if type(t.Variant) == "number" then existing.Variant = t.Variant end
             end
         end
     end
@@ -1260,7 +1266,13 @@ function F.GetSlotInfo(towerName)
             for slot = 1, maxSlots do
                 local item = dec[tostring(slot)]
                 if type(item) == "table" and item.N == towerName then
-                    return slot, { Name = item.N, Level = item.L or 1, Enchant = item.E }
+                    local isShiny = (item.H == true or item.V == 1 or item.Variant == 1 or item.Shiny == true)
+                    return slot, {
+                        Name = item.N,
+                        Level = item.L or 1,
+                        Enchant = item.E,
+                        Variant = isShiny and 1 or nil,
+                    }
                 end
             end
         end
@@ -1271,6 +1283,9 @@ function F.GetSlotInfo(towerName)
         local ok, slot = pcall(pc.SlotOf, towerName)
         if ok and type(slot) == "number" then
             local tInfo = State.Loadout and State.Loadout.Towers and State.Loadout.Towers[tostring(slot)]
+            if type(tInfo) == "table" then
+                tInfo.Variant = (tInfo.Variant == 1 or tInfo.Shiny == true) and 1 or nil
+            end
             return slot, tInfo
         end
     end
@@ -1281,6 +1296,7 @@ function F.GetSlotInfo(towerName)
         for i = 1, maxSlots do
             local entry = ld.Towers[tostring(i)]
             if entry and entry.Name == towerName then
+                entry.Variant = (entry.Variant == 1 or entry.Shiny == true) and 1 or nil
                 return i, entry
             end
         end
@@ -1330,15 +1346,29 @@ function F.GetObstacleWorldPos(obs)
 end
 
 function F.GetObstaclePrice(obs)
-    local pr = State.Modules.PlacementRules
+    local consts = State.Modules.Constants
+    local growth = (consts and type(consts.OBSTACLE_COST_GROWTH) == "number" and consts.OBSTACLE_COST_GROWTH) or 0.5
+    local defCost = (consts and type(consts.OBSTACLE_CLEAR_COST) == "number" and consts.OBSTACLE_CLEAR_COST) or 150
     local cleared = tonumber(LocalPlayer:GetAttribute("ObstaclesCleared")) or 0
-    if pr and type(pr.obstaclePrice) == "function" then
-        local ok, p = pcall(pr.obstaclePrice, obs, cleared)
-        if ok and type(p) == "number" then return p end
-    end
     local base = obs:GetAttribute("RemoveCost")
-    if type(base) ~= "number" or base < 0 then base = 150 end
-    return math.floor(base * (1 + 0.5 * math.max(cleared, 0)) + 0.5)
+    if type(base) ~= "number" or base < 0 then base = defCost end
+    return math.floor(base * (1 + growth * math.max(cleared, 0)) + 0.5)
+end
+
+function F.GetObstacleSummary()
+    local folder = F.GetObstaclesFolder()
+    if not folder then return 0, nil end
+    local count, minPrice = 0, nil
+    for _, obs in ipairs(folder:GetChildren()) do
+        if not obs:GetAttribute("Clearing") and type(obs:GetAttribute("ObstacleId")) == "number" then
+            count += 1
+            local price = F.GetObstaclePrice(obs)
+            if not minPrice or price < minPrice then
+                minPrice = price
+            end
+        end
+    end
+    return count, minPrice
 end
 
 function F.GetMyOwnedTowers(outTable)
@@ -1708,10 +1738,17 @@ local function isPresentOwnedByMe(pres, char, hrpPos)
     end
 
     if char then
-        for _, desc in ipairs(pres:GetDescendants()) do
-            if desc:IsA("JointInstance") or desc:IsA("WeldConstraint") then
-                local p0, p1 = desc.Part0, desc.Part1
-                if (p0 and p0:IsDescendantOf(char)) or (p1 and p1:IsDescendantOf(char)) then
+        local okDesc, descs = pcall(pres.GetDescendants, pres)
+        if okDesc and type(descs) == "table" then
+            for _, desc in ipairs(descs) do
+                local okMatch, hit = pcall(function()
+                    if desc:IsA("JointInstance") or desc:IsA("WeldConstraint") then
+                        local p0, p1 = desc.Part0, desc.Part1
+                        return (p0 and p0:IsDescendantOf(char)) or (p1 and p1:IsDescendantOf(char))
+                    end
+                    return false
+                end)
+                if okMatch and hit then
                     return true
                 end
             end
@@ -2467,44 +2504,24 @@ function F.GetSortedObstacles()
     local folder = F.GetObstaclesFolder()
     if not folder then return Scratch.Obstacles end
 
-    local pr = State.Modules.PlacementRules
-    local lanes = F.GetLanes()
-
     for _, obs in ipairs(folder:GetChildren()) do
         if not obs:GetAttribute("Clearing") then
             local id = obs:GetAttribute("ObstacleId")
             if type(id) == "number" then
                 local price = F.GetObstaclePrice(obs)
                 local pos = F.GetObstacleWorldPos(obs)
-                local dist = math.huge
-                if pr and #lanes > 0 then
-                    local okD, _, d = pcall(pr.nearestPathPoint, pos, lanes)
-                    if okD and type(d) == "number" then dist = d end
-                end
                 table.insert(Scratch.Obstacles, {
                     Inst = obs,
                     Id = id,
                     Price = price,
                     Pos = pos,
-                    PathDist = dist,
                 })
             end
         end
     end
 
-    local prio = Config.ObstaclePriority
     table.sort(Scratch.Obstacles, function(a, b)
-        if prio == "Closest To Path" then
-            if math.abs(a.PathDist - b.PathDist) > 0.25 then
-                return a.PathDist < b.PathDist
-            end
-            return a.Price < b.Price
-        elseif prio == "Most Expensive" then
-            return a.Price > b.Price
-        else
-            if a.Price ~= b.Price then return a.Price < b.Price end
-            return a.PathDist < b.PathDist
-        end
+        return a.Price < b.Price
     end)
 
     return Scratch.Obstacles
@@ -2512,13 +2529,13 @@ end
 
 function F.ClearObstacleById(obsId)
     local remote = State.Remotes.ClearObstacle
-    if not remote then return false end
-    local ok, res = F.InvokeEconomy(remote, obsId)
+    if not remote then return false, false, "no_remote" end
+    local ok, res, extra = F.InvokeEconomy(remote, obsId)
     if ok and res == true then
         State.DropStats.Obstacles += 1
-        return true
+        return true, true, extra
     end
-    return false
+    return false, res, extra
 end
 
 function F.FindObstaclesBlockingPos(pos, footprintSize)
@@ -2548,50 +2565,49 @@ function F.FindObstaclesBlockingPos(pos, footprintSize)
     return Scratch.ObstaclesToCheck
 end
 
-function F.ClearAllAffordableObstacles()
-    if State.ActionBusy then return end
-    State.ActionBusy = true
-    F.SpawnLoop(function()
-        while Controller.Running do
-            local list = F.GetSortedObstacles()
-            local picked = nil
-            local cash = F.GetCash()
-            for _, item in ipairs(list) do
-                if cash >= item.Price then
-                    picked = item
-                    break
-                end
-            end
-            if not picked then break end
-            if F.ClearObstacleById(picked.Id) then
-                F.Log("Cleared obstacle #" .. tostring(picked.Id) .. " ($" .. tostring(picked.Price) .. ")")
-                task.wait(hDelay(0.45, 0.75, 0.20))
-            else
-                break
-            end
-        end
-        State.ActionBusy = false
-    end)
+local function recordObstacleCleared(obs)
+    if not MacroState.IsRecording or F.IsEndPhase() or F.GetPhase() == "Waiting" then return end
+    if not obs or MacroState.RecordedClearedObstacles[obs] then return end
+    local id = obs:GetAttribute("ObstacleId")
+    if type(id) ~= "number" then return end
+    MacroState.RecordedClearedObstacles[obs] = true
+    local pos = F.GetObstacleWorldPos(obs)
+    local disp = obs:GetAttribute("DisplayName")
+    local name = (type(disp) == "string" and disp ~= "") and disp or obs.Name
+    F.PushRecordedStep({
+        action = "clear_obstacle",
+        obstacleId = id,
+        tower = tostring(name),
+        pos = { math.round(pos.X * 100) / 100, math.round(pos.Y * 100) / 100, math.round(pos.Z * 100) / 100 },
+        cost = F.GetObstaclePrice(obs),
+    })
 end
 
-function F.StepAutoBuyObstacles(now)
-    if not Config.AutoBuyObstacles or F.IsEndPhase() then return end
-    if F.GetPhase() == "Waiting" then return end
-    if now < State.Timers.NextObstacleAt or State.EconomyBusy then return end
-    State.Timers.Obstacle = now
-    State.Timers.NextObstacleAt = now + hDelay(0.45, 0.75, 0.45)
+function F.BindObstacleRecorder()
+    local folder = F.GetObstaclesFolder()
+    if not folder then return false end
+    if MacroState.ObstacleFolderRef == folder then return true end
+    MacroState.ObstacleFolderRef = folder
 
-    local list = F.GetSortedObstacles()
-    if #list == 0 then return end
-
-    local cash = F.GetCash()
-    local maxCost = tonumber(Config.MaxObstacleCost) or 0
-    local target = list[1]
-    if target and (maxCost <= 0 or target.Price <= maxCost) and cash >= target.Price then
-        if F.ClearObstacleById(target.Id) then
-            F.Log("Auto cleared obstacle #" .. tostring(target.Id) .. " ($" .. tostring(target.Price) .. ")")
-        end
+    local function watchObs(obs)
+        if not obs or not (obs:IsA("Model") or obs:IsA("BasePart")) then return end
+        F.TrackConn(obs:GetAttributeChangedSignal("Clearing"):Connect(function()
+            if obs:GetAttribute("Clearing") == true then
+                recordObstacleCleared(obs)
+            end
+        end))
     end
+
+    for _, obs in ipairs(folder:GetChildren()) do
+        watchObs(obs)
+    end
+    F.TrackConn(folder.ChildAdded:Connect(watchObs))
+    F.TrackConn(folder.ChildRemoved:Connect(function(obs)
+        if obs:GetAttribute("Clearing") == true then
+            recordObstacleCleared(obs)
+        end
+    end))
+    return true
 end
 
 -- ============================================================================
@@ -2728,8 +2744,19 @@ function F.StartRecording()
     MacroState.RecordUnitCounter = 0
     table.clear(MacroState.RecordUnits)
     table.clear(MacroState.TowerIdToUnitId)
+    table.clear(MacroState.RecordedClearedObstacles)
     MacroState.FileTimingMode = "Full"
     MacroState.LastRecordedTime = math.round(F.GetMatchElapsed() * 100) / 100
+    F.BindObstacleRecorder()
+
+    local obsFolder = F.GetObstaclesFolder()
+    if obsFolder then
+        for _, obs in ipairs(obsFolder:GetChildren()) do
+            if obs:GetAttribute("Clearing") == true then
+                MacroState.RecordedClearedObstacles[obs] = true
+            end
+        end
+    end
 
     for _, entry in ipairs(F.GetMyOwnedTowers(Scratch.OwnedTowers)) do
         MacroState.RecordUnitCounter += 1
@@ -2742,6 +2769,60 @@ function F.StartRecording()
             sold = false,
         }
     end
+
+    local startChar = State.CurrentCharacter or LocalPlayer.Character
+    local startHrp = startChar and startChar:FindFirstChild("HumanoidRootPart")
+    MacroState.LastRecordedMovePos = startHrp and startHrp.Position or nil
+
+    F.SpawnLoop(function()
+        local stillSince = 0
+        local movingActive = false
+        while Controller.Running and MacroState.IsRecording do
+            if Config.RecordMovement and not F.IsEndPhase() and F.GetPhase() ~= "Waiting" and not State.PresentBusy and not State.DropBusy then
+                local char = State.CurrentCharacter or LocalPlayer.Character
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                if hrp and hrp.Parent then
+                    local pos = hrp.Position
+                    local last = MacroState.LastRecordedMovePos
+                    if not last then
+                        MacroState.LastRecordedMovePos = pos
+                    else
+                        local distXZ = math.sqrt((pos.X - last.X)^2 + (pos.Z - last.Z)^2)
+                        local speedXZ = Vector3.new(hrp.AssemblyLinearVelocity.X, 0, hrp.AssemblyLinearVelocity.Z).Magnitude
+                        if distXZ >= 5.5 then
+                            movingActive = true
+                            if speedXZ < 1.2 then
+                                if stillSince == 0 then
+                                    stillSince = os.clock()
+                                elseif (os.clock() - stillSince) >= 0.25 then
+                                    MacroState.LastRecordedMovePos = pos
+                                    stillSince = 0
+                                    movingActive = false
+                                    F.PushRecordedStep({
+                                        action = "move",
+                                        pos = { math.round(pos.X * 100) / 100, math.round(pos.Y * 100) / 100, math.round(pos.Z * 100) / 100 },
+                                    })
+                                end
+                            else
+                                stillSince = 0
+                                if distXZ >= 14.0 then
+                                    MacroState.LastRecordedMovePos = pos
+                                    F.PushRecordedStep({
+                                        action = "move",
+                                        pos = { math.round(pos.X * 100) / 100, math.round(pos.Y * 100) / 100, math.round(pos.Z * 100) / 100 },
+                                    })
+                                end
+                            end
+                        elseif movingActive and speedXZ < 1.2 then
+                            movingActive = false
+                            stillSince = 0
+                        end
+                    end
+                end
+            end
+            task.wait(0.20)
+        end
+    end)
 
     State.StepsDirty = true
     F.UpdateMacroButtons()
@@ -2929,6 +3010,61 @@ local function waitBriefWake(maxSeconds)
     if conn then pcall(function() conn:Disconnect() end) end
 end
 
+local function logStepReject(stepLabel, res, errMsg)
+    local msg = tostring(stepLabel) .. " rejected: " .. tostring(errMsg or res)
+    local now = os.clock()
+    if msg ~= MacroState.LastRejectLog or (now - MacroState.LastRejectLogAt) >= 4.0 then
+        MacroState.LastRejectLog = msg
+        MacroState.LastRejectLogAt = now
+        F.Log(msg)
+    end
+end
+
+local function waitCashRushTimer(mode, cashReadyClock, actionLabel)
+    if mode ~= "Cash Rush" then return true end
+    local baseDelay = tonumber(Config.CashRushDelay) or 1.0
+    if baseDelay <= 0 and not Config.HumanizeTiming then return true end
+    local waitSec = baseDelay + (Config.HumanizeTiming and randFloat(0.15, 0.55) or 0)
+    local readyAt = math.max(cashReadyClock or os.clock(), MacroState.LastActionClock) + waitSec
+    while os.clock() < readyAt and Controller.Running and MacroState.IsPlaying do
+        if F.IsEndPhase() then return false end
+        local rem = math.max(0.1, readyAt - os.clock())
+        F.SetStatus(string.format("Cash Rush %s (%.1fs)", tostring(actionLabel or "Wait"), rem))
+        task.wait(math.min(0.10, rem))
+    end
+    return Controller.Running and MacroState.IsPlaying and not F.IsEndPhase()
+end
+
+local function findMatchingObstacle(step)
+    local folder = F.GetObstaclesFolder()
+    if not folder then return nil, nil end
+    local wantId = tonumber(step.obstacleId)
+    local pArr = step.pos
+    local targetPos = (type(pArr) == "table")
+        and Vector3.new(tonumber(pArr[1]) or 0, tonumber(pArr[2]) or 0, tonumber(pArr[3]) or 0)
+        or nil
+
+    local nearestObs, nearestId, nearestDist = nil, nil, math.huge
+    for _, obs in ipairs(folder:GetChildren()) do
+        if not obs:GetAttribute("Clearing") then
+            local id = obs:GetAttribute("ObstacleId")
+            if type(id) == "number" then
+                if wantId and id == wantId then
+                    return obs, id
+                end
+                if targetPos then
+                    local pos = F.GetObstacleWorldPos(obs)
+                    local d = math.sqrt((pos.X - targetPos.X)^2 + (pos.Z - targetPos.Z)^2)
+                    if d <= 4.5 and d < nearestDist then
+                        nearestObs, nearestId, nearestDist = obs, id, d
+                    end
+                end
+            end
+        end
+    end
+    return nearestObs, nearestId
+end
+
 function F.ExecuteMacroStep(step)
     while Controller.Running and MacroState.IsPlaying and not State.BindingsReady do
         F.SetStatus("Syncing game data...")
@@ -2975,6 +3111,56 @@ function F.ExecuteMacroStep(step)
     local since = os.clock() - MacroState.LastActionClock
     if since < minPace then task.wait(minPace - since) end
 
+    if step.action == "move" then
+        local pArr = step.pos or { 0, 0, 0 }
+        local targetPos = Vector3.new(tonumber(pArr[1]) or 0, tonumber(pArr[2]) or 0, tonumber(pArr[3]) or 0)
+        while Controller.Running and MacroState.IsPlaying and not F.IsEndPhase() and (State.PresentBusy or State.DropBusy) do
+            F.SetStatus("Move wait (collecting)")
+            task.wait(0.15)
+        end
+        if not Controller.Running or not MacroState.IsPlaying or F.IsEndPhase() then return false end
+        local char = State.CurrentCharacter or LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if not (char and hrp and hum) then return false end
+        if math.sqrt((hrp.Position.X - targetPos.X)^2 + (hrp.Position.Z - targetPos.Z)^2) <= 4.0 then
+            return true
+        end
+        F.SetStatus(string.format("Walking to (%.0f, %.0f)", targetPos.X, targetPos.Z))
+        moveToTargetSmart(char, hrp, hum, targetPos, targetPos.Y - 1.5, "Walk (Legit)", function()
+            return not MacroState.IsPlaying or F.IsEndPhase() or State.PresentBusy or State.DropBusy
+        end, 2.5)
+        return true
+
+    elseif step.action == "clear_obstacle" then
+        local obs, obsId = findMatchingObstacle(step)
+        if not obs or not obsId then
+            return true
+        end
+        local price = F.GetObstaclePrice(obs)
+        while Controller.Running and MacroState.IsPlaying and not F.IsEndPhase() and F.GetCash() < price do
+            if obs:GetAttribute("Clearing") == true or not obs.Parent then return true end
+            F.SetStatus(string.format("Need $%d Clear Obstacle", price))
+            waitBriefWake(0.10)
+            obs, obsId = findMatchingObstacle(step)
+            if not obs or not obsId then return true end
+            price = F.GetObstaclePrice(obs)
+        end
+        if not waitCashRushTimer(mode, os.clock(), "Clear Obs") then return false end
+        obs, obsId = findMatchingObstacle(step)
+        if not obs or not obsId then return true end
+
+        F.SetStatus("Clearing Obstacle #" .. tostring(obsId))
+        MacroState.LastActionClock = os.clock()
+        local ok, res, extra = F.ClearObstacleById(obsId)
+        if ok and res == true then
+            F.Log("Cleared recorded obstacle #" .. tostring(obsId) .. " ($" .. tostring(price) .. ")")
+            return true
+        end
+        logStepReject("ClearObstacle #" .. tostring(obsId), res, extra)
+        return false
+    end
+
     local td = State.Modules.TowerData
     local ts = State.Modules.TowerStats
     local placeRemote = State.Remotes.PlaceTower
@@ -2998,12 +3184,12 @@ function F.ExecuteMacroStep(step)
             return false
         end
 
-        local price = (def and ts and ts.placeCost(def, (slotInfo and slotInfo.Level) or 1)) or (tonumber(step.cost) or 0)
+        local price = (def and ts and ts.placeCost(def, (slotInfo and slotInfo.Level) or 1, slotInfo and slotInfo.Variant)) or (tonumber(step.cost) or 0)
         while Controller.Running and MacroState.IsPlaying and not F.IsEndPhase() and F.GetCash() < price do
             F.SetStatus(string.format("Need $%d Place %s", price, step.tower))
             waitBriefWake(0.10)
         end
-        if not Controller.Running or not MacroState.IsPlaying or F.IsEndPhase() then return false end
+        if not waitCashRushTimer(mode, os.clock(), "Place " .. step.tower) then return false end
 
         local pArr = step.pos or { 0, 0, 0 }
         local rawPos = Vector3.new(tonumber(pArr[1]) or 0, tonumber(pArr[2]) or 0, tonumber(pArr[3]) or 0)
@@ -3021,18 +3207,29 @@ function F.ExecuteMacroStep(step)
 
         F.SetStatus("Placing " .. step.tower)
         MacroState.LastActionClock = os.clock()
-        local ok, res
+        local ok, res, extra
         if slotIdx then
-            ok, res = F.InvokeEconomy(placeRemote, slotIdx, finalPos)
+            ok, res, extra = F.InvokeEconomy(placeRemote, slotIdx, finalPos)
         else
-            ok, res = F.InvokeEconomy(placeRemote, 0, finalPos, step.tower)
+            ok, res, extra = F.InvokeEconomy(placeRemote, 0, finalPos, step.tower)
         end
 
         if not (ok and res) then
+            logStepReject("Place " .. tostring(step.tower), res, extra)
+            if Config.SmartAssist and type(extra) == "string" and extra:lower():find("obstacle", 1, true) and def then
+                local pr = State.Modules.PlacementRules
+                local tSz = (pr and pr.tileSizeFor) and pr.tileSizeFor(def.Footprint) or 2
+                for _, obs in ipairs(F.FindObstaclesBlockingPos(finalPos, tSz)) do
+                    if F.GetCash() >= obs.Price then
+                        F.ClearObstacleById(obs.Id)
+                        task.wait(hDelay(0.35, 0.65, 0.12))
+                    end
+                end
+            end
             return false
         end
 
-        local deadline = os.clock() + 2.0
+        local deadline = os.clock() + 2.5
         while os.clock() < deadline and Controller.Running and MacroState.IsPlaying do
             F.SyncTowersFromRenderer()
             local bestId, bestDist = nil, math.huge
@@ -3075,22 +3272,27 @@ function F.ExecuteMacroStep(step)
             if def and ts then
                 local nextUpg = ts.nextUpgrade(def, t.Upgrade or 1)
                 if not nextUpg then return true end
-                cost = nextUpg.Cost
+                cost = (type(ts.upgradeCost) == "function")
+                    and ts.upgradeCost(nextUpg, (t.Variant == 1) and 1 or nil)
+                    or nextUpg.Cost
             end
 
             while Controller.Running and MacroState.IsPlaying and not F.IsEndPhase() and F.GetCash() < cost do
                 F.SetStatus(string.format("Need $%d Upg %s -> Lv%d", cost, t.Name, (t.Upgrade or 1) + 1))
                 waitBriefWake(0.10)
             end
-            if not Controller.Running or not MacroState.IsPlaying or F.IsEndPhase() then return false end
+            if not waitCashRushTimer(mode, os.clock(), "Upg " .. t.Name) then return false end
 
             local prevUpg = t.Upgrade or 1
             F.SetStatus(string.format("Upgrading %s -> Lv%d", t.Name, prevUpg + 1))
             MacroState.LastActionClock = os.clock()
-            local ok, res = F.InvokeEconomy(actionRemote, "Upgrade", tid)
-            if not (ok and res) then return false end
+            local ok, res, extra = F.InvokeEconomy(actionRemote, "Upgrade", tid)
+            if not (ok and res) then
+                logStepReject("Upgrade " .. t.Name, res, extra)
+                return false
+            end
 
-            local waitEnd = os.clock() + 1.5
+            local waitEnd = os.clock() + 1.8
             while os.clock() < waitEnd and Controller.Running and MacroState.IsPlaying do
                 F.SyncTowersFromRenderer()
                 local live = State.LiveTowers[tid]
@@ -3129,14 +3331,16 @@ function F.ExecuteMacroStep(step)
             return true
         end
         if not waitIfStunned(tid) then return false end
+        if not waitCashRushTimer(mode, os.clock(), "Sell " .. tostring(step.tower)) then return false end
         F.SetStatus("Selling " .. tostring(step.tower))
         MacroState.LastActionClock = os.clock()
-        local ok, res = F.InvokeEconomy(actionRemote, "Sell", tid)
+        local ok, res, extra = F.InvokeEconomy(actionRemote, "Sell", tid)
         if ok and res then
             MacroState.SoldUnits[step.unitId] = true
             MacroState.PlayUnitMap[step.unitId] = nil
             return true
         end
+        logStepReject("Sell " .. tostring(step.tower), res, extra)
         return false
 
     elseif step.action == "ability" then
@@ -3214,9 +3418,10 @@ function F.StartPlayback()
                 State.StepsDirty = true
             else
                 MacroState.StepFailCount += 1
-                local maxFails = 5
+                local maxFails = 12
                 if MacroState.StepFailCount >= maxFails then
-                    F.Log("Skipped stuck macro step #" .. tostring(idx))
+                    local st = MacroState.Steps[idx]
+                    F.Log("Skipped stuck step #" .. tostring(idx) .. " (" .. tostring(st and st.action or "?") .. " " .. tostring(st and st.tower or "") .. ")")
                     MacroState.CurrentStep += 1
                     MacroState.StepFailCount = 0
                     MacroState.PlaybackStepArrive = F.GetMatchElapsed()
@@ -3372,7 +3577,9 @@ function F.StartMainLoops()
                 F.StepSkipAndSpeed(now)
                 F.StepPresentRunner()
                 F.StepDropSweep(now)
-                F.StepAutoBuyObstacles(now)
+                if MacroState.IsRecording then
+                    F.BindObstacleRecorder()
+                end
             end)
             if not okLoop then
                 F.Log("Loop err: " .. tostring(errLoop))
@@ -3477,23 +3684,52 @@ local function attachScreenGui(sg)
     if type(gethui) == "function" then
         local okH, hui = pcall(gethui)
         if okH and typeof(hui) == "Instance" then
-            local setOk = pcall(function() sg.Parent = hui end)
+            local setOk = pcall(function()
+                sg.Parent = hui
+                local _ = sg.Name
+            end)
             if setOk and sg.Parent == hui then return end
         end
     end
 
+    local pg = LocalPlayer and (LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 10))
     local cgOk = pcall(function()
         sg.Parent = S.CoreGui
+        local _ = sg.Name
     end)
     if cgOk and sg.Parent == S.CoreGui then return end
 
-    pcall(function()
-        local pg = LocalPlayer:WaitForChild("PlayerGui", 10)
-        if pg then
+    if pg then
+        pcall(function()
             destroyHubGuisIn(pg)
             sg.Parent = pg
-        end
+        end)
+    end
+end
+
+function F.EnsureGuiAccess()
+    if not UI.ScreenGui then return end
+    local okAcc, errAcc = pcall(function()
+        local _ = UI.ScreenGui.Name
+        if UI.TopPill then UI.TopPill.Text = UI.TopPill.Text end
     end)
+    if not okAcc and tostring(errAcc):find("capability", 1, true) then
+        if type(setthreadidentity) == "function" then
+            pcall(setthreadidentity, 8)
+        end
+        local okRetry = pcall(function()
+            local _ = UI.ScreenGui.Name
+        end)
+        if not okRetry and not State.UiReparented then
+            State.UiReparented = true
+            pcall(function()
+                local pg = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+                if pg then
+                    UI.ScreenGui.Parent = pg
+                end
+            end)
+        end
+    end
 end
 
 local UIHelpers = {}
@@ -3636,10 +3872,10 @@ function UIHelpers.addStepper(parent, order, labelTxt, key, stepVal, minVal, max
     valLbl.Parent = row
     makeCorner(valLbl, 5)
     local function refresh()
-        if key == "MaxObstacleCost" and Config[key] <= 0 then
-            valLbl.Text = "Any"
-        elseif key == "MaxMatches" and Config[key] <= 0 then
+        if key == "MaxMatches" and Config[key] <= 0 then
             valLbl.Text = "Unlimited"
+        elseif key == "CashRushDelay" and Config[key] <= 0 then
+            valLbl.Text = "Instant (0s)"
         else
             valLbl.Text = string.format(fmt, Config[key])
         end
@@ -3790,15 +4026,7 @@ local function buildMatchTab(tabMatch)
     })
     UIHelpers.addCycle(cardLoot, 4, "Drop Mode", "DropCollectMode", { "Walk (Legit)", "TP + Remote (Unsafe)", "Remote Only (Unsafe)" })
 
-    local cardObs = UIHelpers.makeCard(tabMatch, 3, "Map Obstacles")
-    UIHelpers.addToggle(cardObs, 1, "Auto Clear Obstacles", "AutoBuyObstacles")
-    UIHelpers.addCycle(cardObs, 2, "Obstacle Priority", "ObstaclePriority", { "Cheapest First", "Closest To Path", "Most Expensive" })
-    UIHelpers.addStepper(cardObs, 3, "Max Obstacle Cost", "MaxObstacleCost", 150, 0, 5000, "$%d")
-    UIHelpers.addButtonRow(cardObs, 4, {
-        { Text = "Clear Affordable Obstacles Now", Color = Theme.Accent, TextColor = Theme.Bg, Callback = function() F.ClearAllAffordableObstacles() end },
-    })
-
-    local cardStealth = UIHelpers.makeCard(tabMatch, 4, "Stealth & Safety")
+    local cardStealth = UIHelpers.makeCard(tabMatch, 3, "Stealth & Safety")
     UIHelpers.addToggle(cardStealth, 1, "Anti-AFK (+ Backup Input)", "AntiAFK")
     UIHelpers.addToggle(cardStealth, 2, "Humanize Timing (Jitter)", "HumanizeTiming")
     UIHelpers.addToggle(cardStealth, 3, "Placement Jiggle (<=2.2 studs)", "PlacementJiggle")
@@ -3886,9 +4114,11 @@ local function buildMacroTab(tabMacro)
     UIHelpers.addCycle(cardSettings, 1, "Timing Mode", "TimingMode", { "Wave + Cash", "Exact Timing", "Cash Rush", "From Macro" }, function()
         State.StepsDirty = true
     end)
-    UIHelpers.addToggle(cardSettings, 2, "Auto-Play On Match Start", "AutoPlayMacro")
-    UIHelpers.addToggle(cardSettings, 3, "Record Abilities", "RecordAbilities")
-    UIHelpers.addToggle(cardSettings, 4, "Smart Assist (Obstacles/Tiles/Stun)", "SmartAssist")
+    UIHelpers.addStepper(cardSettings, 2, "Cash Rush Delay", "CashRushDelay", 0.25, 0.0, 5.0, "%.2fs")
+    UIHelpers.addToggle(cardSettings, 3, "Auto-Play On Match Start", "AutoPlayMacro")
+    UIHelpers.addToggle(cardSettings, 4, "Record Abilities", "RecordAbilities")
+    UIHelpers.addToggle(cardSettings, 5, "Record Character Walk", "RecordMovement")
+    UIHelpers.addToggle(cardSettings, 6, "Smart Assist (Obstacles/Tiles/Stun)", "SmartAssist")
 
     local cardSteps = UIHelpers.makeCard(tabMacro, 3, "Steps Queue")
     local stepHdr = Instance.new("TextLabel")
@@ -4011,6 +4241,13 @@ local function buildMacroTab(tabMacro)
             elseif st.action == "ability" then
                 line = string.format("#%d [W%s %.1fs] Ability #%s (%s)",
                     i, tostring(st.wave or 0), wt, tostring(st.unitId), tostring(st.tower or "?"))
+            elseif st.action == "clear_obstacle" then
+                line = string.format("#%d [W%s %.1fs] Clear Obs #%s ($%s)",
+                    i, tostring(st.wave or 0), wt, tostring(st.obstacleId or "?"), tostring(st.cost or "?"))
+            elseif st.action == "move" and type(st.pos) == "table" then
+                line = string.format("#%d [W%s %.1fs] Walk @(%.1f,%.1f,%.1f)",
+                    i, tostring(st.wave or 0), wt,
+                    tonumber(st.pos[1]) or 0, tonumber(st.pos[2]) or 0, tonumber(st.pos[3]) or 0)
             else
                 line = string.format("#%d [W%s %.1fs] Sell #%s (%s)",
                     i, tostring(st.wave or 0), wt, tostring(st.unitId), tostring(st.tower or "?"))
@@ -4358,55 +4595,74 @@ function F.BuildUI()
     updateScale(true)
 end
 
+local function logUIErrOnce(err)
+    local msg = tostring(err)
+    local now = os.clock()
+    if msg ~= State.LastUIErrMsg or (now - State.LastUIErrAt) >= 15.0 then
+        State.LastUIErrMsg = msg
+        State.LastUIErrAt = now
+        F.Log("UI err: " .. msg)
+    end
+end
+
 function F.StartUILoop()
     F.SpawnLoop(function()
         while Controller.Running do
-            local ok, err = pcall(function()
-                local gs = State.GameState
-                local mapId = (gs and tostring(gs:GetAttribute("Map") or "-")) or "-"
-                local diff = (gs and tostring(gs:GetAttribute("Difficulty") or "-")) or "-"
-                local phase = F.GetPhase()
-                local wave = F.GetWave()
-                local maxW = F.GetMaxWaves()
-                local spd = F.GetGameSpeed()
-                local cash = F.GetCash()
+            F.EnsureGuiAccess()
+            local gs = State.GameState
+            local mapId = (gs and tostring(gs:GetAttribute("Map") or "-")) or "-"
+            local diff = (gs and tostring(gs:GetAttribute("Difficulty") or "-")) or "-"
+            local phase = F.GetPhase()
+            local wave = F.GetWave()
+            local maxW = F.GetMaxWaves()
+            local spd = F.GetGameSpeed()
+            local cash = F.GetCash()
 
+            local okHdr, errHdr = pcall(function()
                 if UI.TopPill then
                     UI.TopPill.Text = string.format("W%d/%d • %gx • $%d", wave, maxW, spd, cash)
                 end
                 if UI.StatusLabel then
                     UI.StatusLabel.Text = string.format("%s (%s) | %s | %s", mapId, diff, phase, MacroState.LastStatus)
                 end
+            end)
+            if not okHdr then logUIErrOnce(errHdr) end
 
-                if UI.TelemetryLabel then
-                    local obsList = F.GetSortedObstacles()
-                    local nextObs = obsList[1]
-                    local nextObsStr = nextObs and ("$" .. tostring(nextObs.Price)) or "None"
+            if UI.TelemetryLabel then
+                local okTel, errTel = pcall(function()
+                    local obsCnt, minObsPrice = F.GetObstacleSummary()
+                    local nextObsStr = minObsPrice and ("$" .. tostring(minObsPrice)) or "None"
                     local ownedCnt = #F.GetMyOwnedTowers(Scratch.OwnedTowers)
                     local presFolder = F.GetPresentsFolder()
                     local char = State.CurrentCharacter or LocalPlayer.Character
                     local hrp = char and char:FindFirstChild("HumanoidRootPart")
-                    local heldList = scanPresents(presFolder, char, hrp and hrp.Position)
+                    local heldCnt = 0
+                    if presFolder then
+                        local okP, heldList = pcall(scanPresents, presFolder, char, hrp and hrp.Position)
+                        if okP and type(heldList) == "table" then
+                            heldCnt = #heldList
+                        end
+                    end
                     UI.TelemetryLabel.Text = string.format(
                         "Map: %s (%s) | Phase: %s | Wave Time: %.1fs\nOwned Units: %d | Obstacles Left: %d (Next: %s)\nPresents Holding: %d/%d | Returned: %d | Mode: %s\nDrops -> Coins: %d | Gingerbread: %d | Mats/Crates: %d | Obs: %d",
                         mapId, diff, phase, F.GetWaveElapsed(),
-                        ownedCnt, #obsList, nextObsStr,
-                        #heldList, MAX_CARRY_PRESENTS, State.DropStats.Presents, Config.PresentMoveMode,
+                        ownedCnt, obsCnt, nextObsStr,
+                        heldCnt, MAX_CARRY_PRESENTS, State.DropStats.Presents, Config.PresentMoveMode,
                         State.DropStats.Coins, State.DropStats.Gingerbreads, State.DropStats.Materials, State.DropStats.Obstacles
                     )
-                end
+                end)
+                if not okTel then logUIErrOnce(errTel) end
+            end
 
-                F.UpdateMacroButtons()
+            F.UpdateMacroButtons()
 
-                if State.FilesDirty and UI.RefreshFiles then pcall(UI.RefreshFiles) end
-                if State.StepsDirty and UI.RefreshSteps then pcall(UI.RefreshSteps) end
-                if State.LogsDirty and UI.LogLabel then
+            if State.FilesDirty and UI.RefreshFiles then pcall(UI.RefreshFiles) end
+            if State.StepsDirty and UI.RefreshSteps then pcall(UI.RefreshSteps) end
+            if State.LogsDirty and UI.LogLabel then
+                pcall(function()
                     State.LogsDirty = false
                     UI.LogLabel.Text = table.concat(State.Logs, "\n")
-                end
-            end)
-            if not ok then
-                F.Log("UI err: " .. tostring(err))
+                end)
             end
             task.wait(0.20)
         end
