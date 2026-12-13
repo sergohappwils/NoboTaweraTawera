@@ -102,7 +102,7 @@ local DefaultConfig = {
     SelectedModifiers = {},
     MaxPlayers = 1,
     FriendsOnly = false,
-    UsePlayTeleport = true,
+    AllowPlayRemoteTP = false,
     HumanizeTiming = true,
     AntiAFK = true,
     HumanIdleNudge = true,
@@ -1025,13 +1025,14 @@ local function hasWallAhead(char, hrp, dirVec, checkDist)
     return false, nil
 end
 
-local function walkSegment(hum, getHrp, targetPos, pad, isAbortFn, timeoutSec)
+local function walkSegment(hum, getHrp, targetPos, pad, isAbortFn, timeoutSec, arriveRadius)
     local deadline = os.clock() + (timeoutSec or 10)
     local hrp = getHrp()
     if not hrp then return false, "Character lost" end
     local lastPos = hrp.Position
     local lastMoveAt = os.clock()
     local nextReissueAt = 0
+    local stopDist = arriveRadius or 2.0
 
     while Controller.Running and os.clock() < deadline do
         hrp = getHrp()
@@ -1054,14 +1055,21 @@ local function walkSegment(hum, getHrp, targetPos, pad, isAbortFn, timeoutSec)
 
         local flatVec = Vector3.new(targetPos.X - hrp.Position.X, 0, targetPos.Z - hrp.Position.Z)
         local flatDist = flatVec.Magnitude
-        if flatDist <= 2.2 then
+        if flatDist <= stopDist then
             return true, "reached"
         end
 
         local now = os.clock()
         if now >= nextReissueAt then
-            -- Forward wall check before/during MoveTo
-            if flatDist > 2.5 then
+            pcall(hum.MoveTo, hum, targetPos)
+            nextReissueAt = now + 1.2
+        end
+
+        if (hrp.Position - lastPos).Magnitude > 0.35 then
+            lastPos = hrp.Position
+            lastMoveAt = now
+        elseif now - lastMoveAt >= 0.35 then
+            if flatDist > 2.4 then
                 local hitWall, wallNorm = hasWallAhead(hrp.Parent, hrp, flatVec.Unit, 3.0)
                 if hitWall and wallNorm then
                     local slide = Vector3.new(-wallNorm.Z, 0, wallNorm.X)
@@ -1070,21 +1078,51 @@ local function walkSegment(hum, getHrp, targetPos, pad, isAbortFn, timeoutSec)
                     return false, "wall_hit"
                 end
             end
-            pcall(hum.MoveTo, hum, targetPos)
-            nextReissueAt = now + randFloat(0.25, 0.40)
+            if now - lastMoveAt >= 0.55 then
+                hum.Jump = true
+                lastMoveAt = now
+                return false, "wall_hit"
+            end
         end
-
-        if (hrp.Position - lastPos).Magnitude > 0.45 then
-            lastPos = hrp.Position
-            lastMoveAt = now
-        elseif now - lastMoveAt >= 0.55 then
-            hum.Jump = true
-            lastMoveAt = now
-            return false, "wall_hit"
-        end
-        task.wait(0.08)
+        task.wait(0.03)
     end
     return false, "segment_timeout"
+end
+
+local function findDoorwayGapTarget(char, hrpPos, destPos)
+    local flat = Vector3.new(destPos.X - hrpPos.X, 0, destPos.Z - hrpPos.Z)
+    if flat.Magnitude < 2 then return nil end
+    local fwd = flat.Unit
+    local side = Vector3.new(-fwd.Z, 0, fwd.X)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { char }
+    params.IgnoreWater = true
+
+    local bestPt = nil
+    local bestAbsOff = math.huge
+    for _, mag in ipairs({ 0, 3, 6, 9, 12, 15, 18, 22, 26 }) do
+        local signs = (mag == 0) and { 0 } or { -1, 1 }
+        for _, sgn in ipairs(signs) do
+            local off = mag * sgn
+            local cand = hrpPos + side * off + Vector3.new(0, 1.0, 0)
+            if not isNearAfkPortal(cand, 2.0) then
+                -- Check side step is clear AND forward path through doorway is clear
+                local sideClear = (mag == 0) or (workspace:Raycast(hrpPos + Vector3.new(0, 1.0, 0), side * off, params) == nil)
+                if sideClear then
+                    local fwdHit = workspace:Raycast(cand, fwd * math.min(flat.Magnitude, 24), params)
+                    if not fwdHit or not fwdHit.Instance.CanCollide then
+                        if math.abs(off) < bestAbsOff then
+                            bestAbsOff = math.abs(off)
+                            bestPt = cand + fwd * 8.0
+                        end
+                    end
+                end
+            end
+        end
+        if bestPt then break end
+    end
+    return bestPt
 end
 
 function F.WalkToPadZone(pad, timeoutSec)
@@ -1123,6 +1161,73 @@ function F.WalkToPadZone(pad, timeoutSec)
     end
 
     local approachPos, doorPos, outVec = getPadApproachData(pad, zone)
+
+    -- Step 0: If spawning outside the building, walk cleanly through the main lobby entrance first (no TP!)
+    local lobby = workspace:FindFirstChild("Lobby")
+    local tpPoints = lobby and lobby:FindFirstChild("TeleportPoints")
+    local playPt = tpPoints and tpPoints:FindFirstChild("Play")
+    if playPt and playPt:IsA("BasePart") and (hrp.Position - playPt.Position).Magnitude > 24 then
+        local hallTarget = playPt.Position
+        for hallTry = 1, 3 do
+            if not Controller.Running then break end
+            hrp, hum = getChar()
+            if not (hrp and hum) then return false, "Character lost" end
+            local okAbortNow, whyAbortNow = checkAbort(hrp)
+            if okAbortNow then
+                pcall(hum.MoveTo, hum, hrp.Position)
+                if whyAbortNow == "inside" then return true, nil end
+                return false, whyAbortNow
+            end
+            if (hrp.Position - hallTarget).Magnitude <= 14 then
+                break
+            end
+
+            local okP, hPath = pcall(function()
+                local p = S.PathfindingService:CreatePath({
+                    AgentRadius = 1.5,
+                    AgentHeight = 5,
+                    AgentCanJump = true,
+                    WaypointSpacing = 7.5,
+                })
+                p:ComputeAsync(hrp.Position, hallTarget)
+                return p
+            end)
+
+            local routed = false
+            if okP and hPath and hPath.Status == Enum.PathStatus.Success then
+                local wps = hPath:GetWaypoints()
+                if #wps > 1 then
+                    routed = true
+                    for i = 2, #wps do
+                        if not Controller.Running then break end
+                        hrp, hum = getChar()
+                        if not (hrp and hum) then return false, "Character lost" end
+                        if wps[i].Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+                        if isNearAfkPortal(wps[i].Position, 2.0) then continue end
+                        local segRadius = (i < #wps) and 4.2 or 2.4
+                        local okSeg, tag = walkSegment(hum, function() local h = getChar(); return h end, wps[i].Position, pad, checkAbort, 4.5, segRadius)
+                        if tag == "inside" then pcall(hum.MoveTo, hum, hrp.Position); return true, nil end
+                        if tag == "Teleporting started" or tag == "Pad claimed by someone else" then pcall(hum.MoveTo, hum, hrp.Position); return false, tag end
+                        if not okSeg then break end
+                    end
+                end
+            end
+
+            hrp, hum = getChar()
+            if hrp and (hrp.Position - hallTarget).Magnitude > 14 and not routed then
+                local gapPt = findDoorwayGapTarget(hrp.Parent, hrp.Position, hallTarget)
+                local segGoal = gapPt or hallTarget
+                local _, tag = walkSegment(hum, function() local h = getChar(); return h end, segGoal, pad, checkAbort, 5.5)
+                if tag == "inside" then pcall(hum.MoveTo, hum, hrp.Position); return true, nil end
+                if tag == "Teleporting started" or tag == "Pad claimed by someone else" then pcall(hum.MoveTo, hum, hrp.Position); return false, tag end
+            elseif hrp and (hrp.Position - hallTarget).Magnitude <= 14 then
+                break
+            end
+        end
+    end
+
+    hrp, hum = getChar()
+    if not (hrp and hum) then return false, "Character lost" end
     local rel = hrp.Position - doorPos
     local forwardDot = rel.X * outVec.X + rel.Z * outVec.Z
     local perpDist = math.abs(rel.X * (-outVec.Z) + rel.Z * outVec.X)
@@ -1149,7 +1254,7 @@ function F.WalkToPadZone(pad, timeoutSec)
                     AgentRadius = 2.0,
                     AgentHeight = 5,
                     AgentCanJump = true,
-                    WaypointSpacing = 3.5,
+                    WaypointSpacing = 7.5,
                 })
                 p:ComputeAsync(hrp.Position, approachPos)
                 return p
@@ -1167,7 +1272,7 @@ function F.WalkToPadZone(pad, timeoutSec)
             end
 
             local segFailed = false
-            for _, wpInfo in ipairs(stepTargetList) do
+            for idx, wpInfo in ipairs(stepTargetList) do
                 if not Controller.Running then break end
                 hrp, hum = getChar()
                 if not (hrp and hum) then return false, "Character lost" end
@@ -1178,10 +1283,11 @@ function F.WalkToPadZone(pad, timeoutSec)
                 if isNearAfkPortal(wpPos, 2.0) then
                     continue
                 end
+                local segRadius = (idx < #stepTargetList) and 4.2 or 2.4
                 local okSeg, tag = walkSegment(hum, function()
                     local h = getChar()
                     return h
-                end, wpPos, pad, checkAbort, 4.5)
+                end, wpPos, pad, checkAbort, 4.5, segRadius)
                 if tag == "inside" then
                     pcall(hum.MoveTo, hum, hrp.Position)
                     return true, nil
@@ -1217,13 +1323,14 @@ function F.WalkToPadZone(pad, timeoutSec)
     local jz = Config.HumanizeTiming and randFloat(-0.65, 0.65) or 0
     local insideTarget = (zone.CFrame * CFrame.new(jx, 0, jz)).Position
 
-    for _, wp in ipairs({ doorPos, insideTarget }) do
+    for idx, wp in ipairs({ doorPos, insideTarget }) do
         hrp, hum = getChar()
         if not (hrp and hum) then return false, "Character lost" end
+        local segRadius = (idx == 1) and 3.4 or 1.8
         local _, tag = walkSegment(hum, function()
             local h = getChar()
             return h
-        end, wp, pad, checkAbort, (timeoutSec or 18.0) * 0.5)
+        end, wp, pad, checkAbort, (timeoutSec or 18.0) * 0.5, segRadius)
         if tag == "inside" then
             pcall(hum.MoveTo, hum, hrp.Position)
             return true, nil
@@ -1482,9 +1589,9 @@ function F.JoinAndConfigure(autoStart)
 
     State.BusyJoining = true
     local okAll, success, msg = pcall(function()
-        -- Use the game's built-in PLAY button remote when outside the elevator hall (optional via UsePlayTeleport)
+        -- Optional PLAY button remote (OFF by default so character walks naturally from spawn)
         local existingPad = F.FindCurrentPad()
-        if not existingPad and Config.UsePlayTeleport then
+        if not existingPad and Config.AllowPlayRemoteTP then
             local lobby = workspace:FindFirstChild("Lobby")
             local tpPoints = lobby and lobby:FindFirstChild("TeleportPoints")
             local playPt = tpPoints and tpPoints:FindFirstChild("Play")
@@ -2004,7 +2111,7 @@ local function buildLobbyTab(tabLobby)
         end
     end)
     UIHelpers.addToggle(cardJoin, 5, "Friends Only", "FriendsOnly")
-    UIHelpers.addToggle(cardJoin, 6, "Use PLAY Remote (Hall TP)", "UsePlayTeleport")
+    UIHelpers.addToggle(cardJoin, 6, "Use PLAY Remote (Hall TP)", "AllowPlayRemoteTP")
     UIHelpers.addToggle(cardJoin, 7, "Auto-Start Match", "AutoStart")
     UIHelpers.addButtonRow(cardJoin, 8, {
         { Text = "Join & Start Now", Color = Theme.Green, TextColor = Theme.Bg, Callback = function()
