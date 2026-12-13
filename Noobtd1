@@ -51,10 +51,16 @@ local LocalPlayer = S.Players.LocalPlayer or S.Players.PlayerAdded:Wait()
 local mySeq = (ENV.__NTD2_HUB_SEQ or 0) + 1
 ENV.__NTD2_HUB_SEQ = mySeq
 
+if ENV.__NTD2_FROM_TP ~= true then
+    ENV.__NTD2_USER_UNLOADED = false
+end
+
 if ENV.NTD2Hub and type(ENV.NTD2Hub.Unload) == "function" then
+    ENV.__NTD2_INTERNAL_UNLOAD = true
     pcall(function()
         ENV.NTD2Hub:Unload()
     end)
+    ENV.__NTD2_INTERNAL_UNLOAD = false
 end
 
 local Controller = {
@@ -360,9 +366,30 @@ local VALID_PRESENT_MODES = {
 
 local LOADER_SETTINGS_PATH = ROOT_FOLDER .. "/loader_settings.json"
 local LOADER_CACHE_PATH = ROOT_FOLDER .. "/cache/loader_cache.luau"
+local LOCAL_LOADER_NOEXT = ROOT_FOLDER .. "/NoobTD1_Loader"
 local LOCAL_LOADER_PATH = ROOT_FOLDER .. "/NoobTD1_Loader.txt"
+local LOCAL_MATCH_LOWER = ROOT_FOLDER .. "/Noobtd1"
+local LOCAL_MATCH_NOEXT = ROOT_FOLDER .. "/NoobTD1"
 local LOCAL_MATCH_PATH = ROOT_FOLDER .. "/NoobTD1.txt"
 local MATCH_CACHE_PATH = ROOT_FOLDER .. "/cache/match_cache.luau"
+
+local function updateLoaderSettingsFile(patch)
+    pcall(function()
+        if not writefile then return end
+        F.EnsureFolders()
+        local out = { autoExecute = Config.AutoExecuteOnTP == true }
+        if isfile and readfile and isfile(LOADER_SETTINGS_PATH) then
+            local ok, dec = pcall(S.HttpService.JSONDecode, S.HttpService, readfile(LOADER_SETTINGS_PATH))
+            if ok and type(dec) == "table" then
+                out = dec
+            end
+        end
+        for k, v in pairs(patch) do
+            out[k] = v
+        end
+        writefile(LOADER_SETTINGS_PATH, S.HttpService:JSONEncode(out))
+    end)
+end
 
 function F.LoadLoaderSettings()
     pcall(function()
@@ -374,31 +401,28 @@ function F.LoadLoaderSettings()
             Config.AutoExecuteOnTP = dec.autoExecute
         end
     end)
+    if ENV.__NTD2_FROM_TP ~= true then
+        updateLoaderSettingsFile({ userUnloaded = false })
+    end
 end
 
 function F.SaveLoaderSettings(enabled)
     local val = (enabled == true)
     Config.AutoExecuteOnTP = val
-    pcall(function()
-        if not writefile then return end
-        F.EnsureFolders()
-        local out = {}
-        if isfile and readfile and isfile(LOADER_SETTINGS_PATH) then
-            local ok, dec = pcall(S.HttpService.JSONDecode, S.HttpService, readfile(LOADER_SETTINGS_PATH))
-            if ok and type(dec) == "table" then
-                out = dec
-            end
-        end
-        out.autoExecute = val
-        writefile(LOADER_SETTINGS_PATH, S.HttpService:JSONEncode(out))
-    end)
+    if val then
+        ENV.__NTD2_USER_UNLOADED = false
+    end
+    updateLoaderSettingsFile({
+        autoExecute = val,
+        userUnloaded = val and false or nil,
+    })
     if val then
         F.ArmTeleportLoader()
     end
 end
 
 function F.ArmTeleportLoader()
-    if not Config.AutoExecuteOnTP or ENV.__NTD2_TP_ARMED then return end
+    if not Config.AutoExecuteOnTP or ENV.__NTD2_TP_ARMED or ENV.__NTD2_USER_UNLOADED == true then return end
     local qot = (type(queue_on_teleport) == "function" and queue_on_teleport)
         or (type(queueonteleport) == "function" and queueonteleport)
         or (syn and type(syn.queue_on_teleport) == "function" and syn.queue_on_teleport)
@@ -407,22 +431,25 @@ function F.ArmTeleportLoader()
 
     local payload = string.format([[
 local env = (type(getgenv) == "function" and getgenv()) or _G
+if env.__NTD2_USER_UNLOADED == true then return end
 local http = game:GetService("HttpService")
 local autoExec = true
+local userUnloaded = false
 if isfile and readfile and isfile(%q) then
     local okR, raw = pcall(readfile, %q)
     if okR and type(raw) == "string" and raw ~= "" then
         local okD, dec = pcall(http.JSONDecode, http, raw)
-        if okD and type(dec) == "table" and dec.autoExecute == false then
-            autoExec = false
+        if okD and type(dec) == "table" then
+            if dec.autoExecute == false then autoExec = false end
+            if dec.userUnloaded == true then userUnloaded = true end
         end
     end
 end
-if not autoExec then return end
+if not autoExec or userUnloaded then return end
 env.__NTD2_FROM_TP = true
 env.__NTD2_TP_ARMED = false
 if isfile and readfile and type(loadstring) == "function" then
-    for _, p in ipairs({ %q, %q, %q, %q }) do
+    for _, p in ipairs({ %q, %q, %q, %q, %q, %q, %q }) do
         local okI, ex = pcall(isfile, p)
         if okI and ex then
             local okF, src = pcall(readfile, p)
@@ -436,7 +463,7 @@ if isfile and readfile and type(loadstring) == "function" then
         end
     end
 end
-]], LOADER_SETTINGS_PATH, LOADER_SETTINGS_PATH, LOCAL_LOADER_PATH, LOADER_CACHE_PATH, LOCAL_MATCH_PATH, MATCH_CACHE_PATH)
+]], LOADER_SETTINGS_PATH, LOADER_SETTINGS_PATH, LOCAL_LOADER_NOEXT, LOCAL_LOADER_PATH, LOADER_CACHE_PATH, LOCAL_MATCH_LOWER, LOCAL_MATCH_NOEXT, LOCAL_MATCH_PATH, MATCH_CACHE_PATH)
 
     local okQ = pcall(qot, payload)
     if okQ then
@@ -3286,24 +3313,40 @@ local function isHubGui(inst)
     return inst and (inst:GetAttribute("__NTD2_HUB_UI") == true or inst.Name == "NTD2AutoHub")
 end
 
-local function attachScreenGui(sg)
+local function destroyHubGuisIn(container)
+    if not container then return end
+    pcall(function()
+        for _, ch in ipairs(container:GetChildren()) do
+            if isHubGui(ch) then
+                ch:Destroy()
+            end
+        end
+    end)
+end
+
+function F.DestroyAllHubGuis()
     if type(gethui) == "function" then
         local okH, hui = pcall(gethui)
         if okH and typeof(hui) == "Instance" then
-            pcall(function()
-                for _, old in ipairs(hui:GetChildren()) do
-                    if isHubGui(old) then old:Destroy() end
-                end
-            end)
+            destroyHubGuisIn(hui)
+        end
+    end
+    destroyHubGuisIn(S.CoreGui)
+    local pg = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    destroyHubGuisIn(pg)
+end
+
+local function attachScreenGui(sg)
+    F.DestroyAllHubGuis()
+    if type(gethui) == "function" then
+        local okH, hui = pcall(gethui)
+        if okH and typeof(hui) == "Instance" then
             local setOk = pcall(function() sg.Parent = hui end)
             if setOk and sg.Parent == hui then return end
         end
     end
 
     local cgOk = pcall(function()
-        for _, old in ipairs(S.CoreGui:GetChildren()) do
-            if isHubGui(old) then old:Destroy() end
-        end
         sg.Parent = S.CoreGui
     end)
     if cgOk and sg.Parent == S.CoreGui then return end
@@ -3311,9 +3354,7 @@ local function attachScreenGui(sg)
     pcall(function()
         local pg = LocalPlayer:WaitForChild("PlayerGui", 10)
         if pg then
-            for _, old in ipairs(pg:GetChildren()) do
-                if isHubGui(old) then old:Destroy() end
-            end
+            destroyHubGuisIn(pg)
             sg.Parent = pg
         end
     end)
@@ -4274,10 +4315,16 @@ function Controller:Unload()
     pcall(function() State.WakeMacro:Destroy() end)
     pcall(function() State.WakeTower:Destroy() end)
 
+    if not ENV.__NTD2_INTERNAL_UNLOAD then
+        ENV.__NTD2_USER_UNLOADED = true
+        updateLoaderSettingsFile({ userUnloaded = true })
+    end
+
     if UI.ScreenGui then
         pcall(function() UI.ScreenGui:Destroy() end)
         UI.ScreenGui = nil
     end
+    F.DestroyAllHubGuis()
 
     if ENV.NTD2Hub == self then
         ENV.NTD2Hub = nil
