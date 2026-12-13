@@ -180,13 +180,18 @@ local function httpGetText(url)
         return game:HttpGet(bustedUrl)
     end)
     if okG and type(resG) == "string" and #resG > 0 then
+        if resG:match("^404:") or resG:match("^%s*<") then
+            return nil, "bad_body:" .. resG:sub(1, 32)
+        end
         return resG, "HttpGet"
     end
+    local gErr = okG and ("empty:" .. tostring(type(resG))) or tostring(resG)
 
     local reqFn = (type(request) == "function" and request)
         or (type(http_request) == "function" and http_request)
         or (syn and type(syn.request) == "function" and syn.request)
         or (http and type(http.request) == "function" and http.request)
+    local rErr = "no_request_fn"
     if reqFn then
         local okR, resp = pcall(reqFn, {
             Url = bustedUrl,
@@ -194,13 +199,16 @@ local function httpGetText(url)
             Headers = { ["Cache-Control"] = "no-cache" },
         })
         if okR and type(resp) == "table" and (resp.StatusCode == nil or (resp.StatusCode >= 200 and resp.StatusCode < 300)) then
-            if type(resp.Body) == "string" and #resp.Body > 0 then
+            if type(resp.Body) == "string" and #resp.Body > 0 and not resp.Body:match("^404:") and not resp.Body:match("^%s*<") then
                 return resp.Body, "request"
             end
+            rErr = "bad_body_len_" .. tostring(type(resp.Body) == "string" and #resp.Body or 0)
+        else
+            rErr = okR and ("http_" .. tostring(type(resp) == "table" and resp.StatusCode or "bad_resp")) or tostring(resp)
         end
     end
 
-    return nil, "fetch_failed"
+    return nil, "HttpGet=" .. gErr .. ";Req=" .. rErr
 end
 
 local function verifySyntax(src)
@@ -215,17 +223,20 @@ local function verifySyntax(src)
 end
 
 local function fetchAndCacheScript(url, localPaths, cachePath, label)
-    local remoteSrc = httpGetText(url)
+    local remoteSrc, remoteErr = httpGetText(url)
+    local rReason = tostring(remoteErr or "none")
     if remoteSrc then
         local fn, synErr = verifySyntax(remoteSrc)
         if fn then
             atomicWrite(cachePath, remoteSrc)
             return fn, "remote"
         else
+            rReason = "syntax:" .. tostring(synErr)
             warn(string.format("[NTD2 Loader] Remote %s syntax error: %s", label, tostring(synErr)))
         end
     end
 
+    local lReason = "not_found"
     local localSrc = readFirstLocal(localPaths)
     if localSrc then
         local fn, synErr = verifySyntax(localSrc)
@@ -233,21 +244,24 @@ local function fetchAndCacheScript(url, localPaths, cachePath, label)
             atomicWrite(cachePath, localSrc)
             return fn, "local"
         else
+            lReason = "syntax:" .. tostring(synErr)
             warn(string.format("[NTD2 Loader] Local %s syntax error: %s", label, tostring(synErr)))
         end
     end
 
+    local cReason = "not_found"
     local cacheSrc = safeRead(cachePath)
     if cacheSrc then
         local fn, synErr = verifySyntax(cacheSrc)
         if fn then
             return fn, "cache"
         else
+            cReason = "syntax:" .. tostring(synErr)
             warn(string.format("[NTD2 Loader] Cached %s syntax error: %s", label, tostring(synErr)))
         end
     end
 
-    return nil, "unavailable"
+    return nil, string.format("remote(%s) local(%s) cache(%s)", rReason, lReason, cReason)
 end
 
 local function cacheLoaderSelf()
