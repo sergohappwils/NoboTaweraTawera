@@ -2,10 +2,10 @@
 -- NTD 2 // GITHUB LOADER & TELEPORT ORCHESTRATOR
 -- ============================================================================
 
-local REPO_BASE = "https://raw.githubusercontent.com/<YOUR_USER>/<YOUR_REPO>/refs/heads/main"
-local LOADER_URL = REPO_BASE .. "/NoobTD1_Loader.txt"
-local LOBBY_URL = REPO_BASE .. "/NoobTD1_Lobby.txt"
-local MATCH_URL = REPO_BASE .. "/NoobTD1.txt"
+local REPO_BASE = "https://raw.githubusercontent.com/sergohappwils/NoboTaweraTawera/refs/heads/main"
+local LOADER_URL = REPO_BASE .. "/NoobTD1_Loader"
+local LOBBY_URL = REPO_BASE .. "/NoobTD1_Lobby"
+local MATCH_URL = REPO_BASE .. "/Noobtd1"
 
 local LOBBY_PLACE_ID = 107692872394679
 local MATCH_PLACE_ID = 119605886470505
@@ -19,9 +19,9 @@ local LOADER_CACHE = CACHE_FOLDER .. "/loader_cache.luau"
 local LOBBY_CACHE = CACHE_FOLDER .. "/lobby_cache.luau"
 local MATCH_CACHE = CACHE_FOLDER .. "/match_cache.luau"
 
-local LOCAL_LOADER_PATH = ROOT_FOLDER .. "/NoobTD1_Loader.txt"
-local LOCAL_LOBBY_PATH = ROOT_FOLDER .. "/NoobTD1_Lobby.txt"
-local LOCAL_MATCH_PATH = ROOT_FOLDER .. "/NoobTD1.txt"
+local LOCAL_LOADER_PATHS = { ROOT_FOLDER .. "/NoobTD1_Loader", ROOT_FOLDER .. "/NoobTD1_Loader.txt" }
+local LOCAL_LOBBY_PATHS = { ROOT_FOLDER .. "/NoobTD1_Lobby", ROOT_FOLDER .. "/NoobTD1_Lobby.txt" }
+local LOCAL_MATCH_PATHS = { ROOT_FOLDER .. "/Noobtd1", ROOT_FOLDER .. "/NoobTD1", ROOT_FOLDER .. "/NoobTD1.txt" }
 
 if not game:IsLoaded() then
     game.Loaded:Wait()
@@ -37,7 +37,8 @@ local ENV = (type(getgenv) == "function" and getgenv()) or _G
 local mySeq = (ENV.__NTD2_LOADER_SEQ or 0) + 1
 ENV.__NTD2_LOADER_SEQ = mySeq
 
-if ENV.__NTD2_FROM_TP == true then
+local fromTP = (ENV.__NTD2_FROM_TP == true)
+if fromTP then
     ENV.__NTD2_FROM_TP = false
     if ENV.__NTD2_LOADER_GAME == game
         and ENV.__NTD2_LOADER_PLACE == game.PlaceId
@@ -45,6 +46,8 @@ if ENV.__NTD2_FROM_TP == true then
     then
         return
     end
+else
+    ENV.__NTD2_USER_UNLOADED = false
 end
 
 local function ensureFolders()
@@ -67,6 +70,20 @@ local function safeRead(path)
     return nil
 end
 
+local function readFirstLocal(paths)
+    if type(paths) == "string" then
+        return safeRead(paths)
+    end
+    if type(paths) == "table" then
+        for _, p in ipairs(paths) do
+            local txt = safeRead(p)
+            if txt and #txt > 0 then
+                return txt
+            end
+        end
+    end
+    return nil
+end
 local function atomicWrite(path, content)
     if not (writefile and type(content) == "string" and #content > 0) then
         return false
@@ -95,30 +112,49 @@ local function readStartupDelay()
     ensureFolders()
     local raw = safeRead(DELAY_PATH)
     if raw == nil then
-        atomicWrite(DELAY_PATH, "3")
-        return 3
+        atomicWrite(DELAY_PATH, "1")
+        return 1
     end
     local num = tonumber((raw:match("^%s*(.-)%s*$")))
     if not num then
-        return 3
+        return 1
     end
     return math.clamp(num, 0, 30)
 end
 
-local function loadSettings()
+local function loadSettings(isFromTP)
     ensureFolders()
-    local settings = { autoExecute = true }
+    local settings = { autoExecute = true, userUnloaded = false }
     local raw = safeRead(SETTINGS_PATH)
+    local dirty = (raw == nil or raw == "")
     if raw and raw ~= "" then
         local ok, dec = pcall(HttpService.JSONDecode, HttpService, raw)
-        if ok and type(dec) == "table" and type(dec.autoExecute) == "boolean" then
-            settings.autoExecute = dec.autoExecute
-            return settings
+        if ok and type(dec) == "table" then
+            if type(dec.autoExecute) == "boolean" then
+                settings.autoExecute = dec.autoExecute
+            else
+                dirty = true
+            end
+            if type(dec.userUnloaded) == "boolean" then
+                settings.userUnloaded = dec.userUnloaded
+            else
+                dirty = true
+            end
+        else
+            dirty = true
         end
     end
-    pcall(function()
-        atomicWrite(SETTINGS_PATH, HttpService:JSONEncode(settings))
-    end)
+
+    if not isFromTP and settings.userUnloaded then
+        settings.userUnloaded = false
+        dirty = true
+    end
+
+    if dirty then
+        pcall(function()
+            atomicWrite(SETTINGS_PATH, HttpService:JSONEncode(settings))
+        end)
+    end
     return settings
 end
 
@@ -129,13 +165,19 @@ local function isPlaceholderRepo(url)
         or url:find("<YOUR_REPO>", 1, true) ~= nil
 end
 
+local function bustUrl(url)
+    local sep = url:find("?", 1, true) and "&" or "?"
+    return url .. sep .. "cb=" .. tostring(os.time())
+end
+
 local function httpGetText(url)
     if isPlaceholderRepo(url) then
         return nil, "placeholder_url"
     end
 
+    local bustedUrl = bustUrl(url)
     local okG, resG = pcall(function()
-        return game:HttpGet(url)
+        return game:HttpGet(bustedUrl)
     end)
     if okG and type(resG) == "string" and #resG > 0 then
         return resG, "HttpGet"
@@ -146,7 +188,11 @@ local function httpGetText(url)
         or (syn and type(syn.request) == "function" and syn.request)
         or (http and type(http.request) == "function" and http.request)
     if reqFn then
-        local okR, resp = pcall(reqFn, { Url = url, Method = "GET" })
+        local okR, resp = pcall(reqFn, {
+            Url = bustedUrl,
+            Method = "GET",
+            Headers = { ["Cache-Control"] = "no-cache" },
+        })
         if okR and type(resp) == "table" and (resp.StatusCode == nil or (resp.StatusCode >= 200 and resp.StatusCode < 300)) then
             if type(resp.Body) == "string" and #resp.Body > 0 then
                 return resp.Body, "request"
@@ -168,7 +214,7 @@ local function verifySyntax(src)
     return fn, nil
 end
 
-local function fetchAndCacheScript(url, localPath, cachePath, label)
+local function fetchAndCacheScript(url, localPaths, cachePath, label)
     local remoteSrc = httpGetText(url)
     if remoteSrc then
         local fn, synErr = verifySyntax(remoteSrc)
@@ -180,7 +226,7 @@ local function fetchAndCacheScript(url, localPath, cachePath, label)
         end
     end
 
-    local localSrc = safeRead(localPath)
+    local localSrc = readFirstLocal(localPaths)
     if localSrc then
         local fn, synErr = verifySyntax(localSrc)
         if fn then
@@ -210,7 +256,7 @@ local function cacheLoaderSelf()
         atomicWrite(LOADER_CACHE, remoteSrc)
         return
     end
-    local localSrc = safeRead(LOCAL_LOADER_PATH)
+    local localSrc = readFirstLocal(LOCAL_LOADER_PATHS)
     if localSrc and verifySyntax(localSrc) then
         atomicWrite(LOADER_CACHE, localSrc)
     end
@@ -227,30 +273,50 @@ end
 local function buildTeleportPayload()
     return string.format([[
 local env = (type(getgenv) == "function" and getgenv()) or _G
+if env.__NTD2_USER_UNLOADED == true then return end
 local http = game:GetService("HttpService")
 local autoExec = true
+local userUnloaded = false
 if isfile and readfile and isfile(%q) then
     local okR, raw = pcall(readfile, %q)
     if okR and type(raw) == "string" and raw ~= "" then
         local okD, dec = pcall(http.JSONDecode, http, raw)
-        if okD and type(dec) == "table" and dec.autoExecute == false then
-            autoExec = false
+        if okD and type(dec) == "table" then
+            if dec.autoExecute == false then autoExec = false end
+            if dec.userUnloaded == true then userUnloaded = true end
         end
     end
 end
-if not autoExec then return end
+if not autoExec or userUnloaded then return end
 env.__NTD2_FROM_TP = true
 env.__NTD2_TP_ARMED = false
 local url = %q
 local src = nil
 if not url:find("<YOUR_USER>", 1, true) and not url:find("<YOUR_REPO>", 1, true) then
-    local okG, body = pcall(function() return game:HttpGet(url) end)
+    local busted = url .. (url:find("?", 1, true) and "&" or "?") .. "cb=" .. tostring(os.time())
+    local okG, body = pcall(function() return game:HttpGet(busted) end)
     if okG and type(body) == "string" and #body > 16 then
         src = body
     end
+    if not src then
+        local reqFn = (type(request) == "function" and request)
+            or (type(http_request) == "function" and http_request)
+            or (syn and type(syn.request) == "function" and syn.request)
+            or (http and type(http.request) == "function" and http.request)
+        if reqFn then
+            local okR, resp = pcall(reqFn, {
+                Url = busted,
+                Method = "GET",
+                Headers = { ["Cache-Control"] = "no-cache" },
+            })
+            if okR and type(resp) == "table" and type(resp.Body) == "string" and #resp.Body > 16 then
+                src = resp.Body
+            end
+        end
+    end
 end
 if not src and isfile and readfile then
-    for _, p in ipairs({ %q, %q }) do
+    for _, p in ipairs({ %q, %q, %q }) do
         local okI, ex = pcall(isfile, p)
         if okI and ex then
             local okF, txt = pcall(readfile, p)
@@ -267,11 +333,11 @@ if src and type(loadstring) == "function" then
         task.spawn(fn)
     end
 end
-]], SETTINGS_PATH, SETTINGS_PATH, LOADER_URL, LOCAL_LOADER_PATH, LOADER_CACHE)
+]], SETTINGS_PATH, SETTINGS_PATH, LOADER_URL, LOCAL_LOADER_PATHS[1], LOCAL_LOADER_PATHS[2], LOADER_CACHE)
 end
 
 local function armTeleportQueue(settings)
-    if not settings.autoExecute or ENV.__NTD2_TP_ARMED then
+    if not settings.autoExecute or settings.userUnloaded or ENV.__NTD2_USER_UNLOADED == true or ENV.__NTD2_TP_ARMED then
         return
     end
     local qot = getQueueOnTeleport()
@@ -285,9 +351,11 @@ end
 local function unloadHub(globalKey)
     local inst = ENV[globalKey]
     if inst and type(inst.Unload) == "function" then
+        ENV.__NTD2_INTERNAL_UNLOAD = true
         pcall(function()
             inst:Unload()
         end)
+        ENV.__NTD2_INTERNAL_UNLOAD = false
     end
 end
 
@@ -324,7 +392,10 @@ end
 -- BOOT SEQUENCE
 -- ============================================================================
 local startupDelay = readStartupDelay()
-local settings = loadSettings()
+local settings = loadSettings(fromTP)
+if settings.userUnloaded or ENV.__NTD2_USER_UNLOADED == true then
+    return
+end
 cacheLoaderSelf()
 
 if startupDelay > 0 then
@@ -349,7 +420,7 @@ if role == "AFK" then
     return
 elseif role == "LOBBY" then
     unloadHub("NTD2Hub")
-    local fn, srcKind = fetchAndCacheScript(LOBBY_URL, LOCAL_LOBBY_PATH, LOBBY_CACHE, "Lobby")
+    local fn, srcKind = fetchAndCacheScript(LOBBY_URL, LOCAL_LOBBY_PATHS, LOBBY_CACHE, "Lobby")
     if fn then
         print("[NTD2 Loader] Launching Lobby script from " .. tostring(srcKind))
         local okRun, errRun = pcall(fn)
@@ -361,7 +432,7 @@ elseif role == "LOBBY" then
     end
 elseif role == "MATCH" then
     unloadHub("NTD2LobbyHub")
-    local fn, srcKind = fetchAndCacheScript(MATCH_URL, LOCAL_MATCH_PATH, MATCH_CACHE, "Match")
+    local fn, srcKind = fetchAndCacheScript(MATCH_URL, LOCAL_MATCH_PATHS, MATCH_CACHE, "Match")
     if fn then
         print("[NTD2 Loader] Launching Match script from " .. tostring(srcKind))
         local okRun, errRun = pcall(fn)
