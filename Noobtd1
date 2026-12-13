@@ -17,6 +17,7 @@ local S = {
     VirtualUser = game:GetService("VirtualUser"),
     CoreGui = game:GetService("CoreGui"),
     GuiService = game:GetService("GuiService"),
+    PathfindingService = game:GetService("PathfindingService"),
 }
 
 local RNG = Random.new(math.floor((os.clock() % 1000) * 1000000) + os.time())
@@ -1812,40 +1813,131 @@ local function moveToTargetSmart(char, hrp, hum, targetXZ, floorFallbackY, mode,
         end
         return false
     else
-        -- Legit Walk (Humanoid:MoveTo) with stuck jump / nudge
+        -- Legit Walk (PathfindingService + Humanoid:MoveTo) with wall-avoidance & unstuck sidestep
         local startClock = os.clock()
-        local lastProgressClock = startClock
-        local lastPos = hrp.Position
-        local timeout = math.clamp(((destPos - lastPos).Magnitude / math.max(hum.WalkSpeed, 16)) + 1.8, 2.0, 6.0)
+        local initDist = (destPos - hrp.Position).Magnitude
+        local timeout = math.clamp((initDist / math.max(hum.WalkSpeed, 16)) * 1.5 + 3.5, 4.0, 22.0)
 
-        hum:MoveTo(Vector3.new(targetXZ.X, floorY, targetXZ.Z))
+        local function walkDirectSegment(segTarget, segDeadline)
+            local lastPos = hrp.Position
+            local lastProgressClock = os.clock()
+            local nextMoveIssue = 0
+            local sidestepCount = 0
 
-        while Controller.Running and hrp and hrp.Parent and hum and hum.Parent do
-            if shouldAbortFn and shouldAbortFn() then
-                hum:MoveTo(hrp.Position)
+            while Controller.Running and hrp and hrp.Parent and hum and hum.Parent do
+                if shouldAbortFn and shouldAbortFn() then
+                    pcall(hum.MoveTo, hum, hrp.Position)
+                    return "abort"
+                end
+                local cur = hrp.Position
+                local dx = targetXZ.X - cur.X
+                local dz = targetXZ.Z - cur.Z
+                if (dx * dx + dz * dz) <= stopRadiusSq then
+                    return "arrived"
+                end
+                local sdx = segTarget.X - cur.X
+                local sdz = segTarget.Z - cur.Z
+                if (sdx * sdx + sdz * sdz) <= math.max(stopRadiusSq, 6.25) then
+                    return "segment"
+                end
+                local now = os.clock()
+                if now >= segDeadline or (now - startClock) >= timeout then
+                    return "timeout"
+                end
+
+                if now >= nextMoveIssue then
+                    pcall(hum.MoveTo, hum, segTarget)
+                    nextMoveIssue = now + randFloat(0.22, 0.35)
+                end
+
+                if (cur - lastPos).Magnitude >= 0.45 then
+                    lastPos = cur
+                    lastProgressClock = now
+                elseif (now - lastProgressClock) >= 0.50 then
+                    hum.Jump = true
+                    sidestepCount += 1
+                    lastProgressClock = now
+                    if sidestepCount >= 2 then
+                        -- Lateral sidestep to peel off a wall/corner before re-routing
+                        local flat = Vector3.new(segTarget.X - cur.X, 0, segTarget.Z - cur.Z)
+                        if flat.Magnitude > 0.2 then
+                            local dir = flat.Unit
+                            local sideSign = (sidestepCount % 2 == 0) and 1 or -1
+                            local sideVec = Vector3.new(-dir.Z * sideSign, 0, dir.X * sideSign)
+                            pcall(hum.MoveTo, hum, cur + sideVec * 4.5 + dir * 2.0)
+                            task.wait(0.28)
+                        end
+                        return "stuck"
+                    end
+                    pcall(hum.MoveTo, hum, segTarget)
+                end
+                task.wait(0.05)
+            end
+            return "abort"
+        end
+
+        local function tryPathWalk()
+            local okPath, path = pcall(function()
+                local p = S.PathfindingService:CreatePath({
+                    AgentRadius = 2.0,
+                    AgentHeight = 5,
+                    AgentCanJump = true,
+                    WaypointSpacing = 4,
+                })
+                p:ComputeAsync(hrp.Position, destPos)
+                return p
+            end)
+            if not (okPath and path and path.Status == Enum.PathStatus.Success) then
                 return false
             end
-            local cur = hrp.Position
-            local dx = targetXZ.X - cur.X
-            local dz = targetXZ.Z - cur.Z
-            if (dx * dx + dz * dz) <= stopRadiusSq then
-                return true
-            end
-            local now = os.clock()
-            if now - startClock >= timeout then
+            local wps = path:GetWaypoints()
+            if #wps < 2 then
                 return false
             end
-            if (cur - lastPos).Magnitude >= 0.4 then
-                lastPos = cur
-                lastProgressClock = now
-            elseif now - lastProgressClock >= 0.45 then
-                hum.Jump = true
-                hum:MoveTo(Vector3.new(targetXZ.X, floorY, targetXZ.Z))
-                lastProgressClock = now
-            else
-                hum:MoveTo(Vector3.new(targetXZ.X, floorY, targetXZ.Z))
+            for i = 2, #wps do
+                if not Controller.Running or not (hrp and hrp.Parent and hum and hum.Parent) then
+                    return "abort"
+                end
+                if wps[i].Action == Enum.PathWaypointAction.Jump then
+                    hum.Jump = true
+                end
+                local res = walkDirectSegment(wps[i].Position, os.clock() + 4.5)
+                if res == "arrived" then
+                    return "arrived"
+                elseif res == "abort" then
+                    return "abort"
+                elseif res == "stuck" or res == "timeout" then
+                    return "repath"
+                end
             end
-            task.wait(0.05)
+            local cur = hrp and hrp.Position
+            if cur then
+                local dx = targetXZ.X - cur.X
+                local dz = targetXZ.Z - cur.Z
+                if (dx * dx + dz * dz) <= stopRadiusSq then
+                    return "arrived"
+                end
+            end
+            return "repath"
+        end
+
+        -- Use PathfindingService right away for long/cross-map runs, or fallback on wall hit
+        if initDist > 12 then
+            for _ = 1, 3 do
+                local pRes = tryPathWalk()
+                if pRes == "arrived" then return true end
+                if pRes == "abort" then return false end
+                if not pRes then break end
+                if (os.clock() - startClock) >= timeout then return false end
+            end
+        end
+
+        local directRes = walkDirectSegment(Vector3.new(targetXZ.X, floorY, targetXZ.Z), startClock + timeout)
+        if directRes == "arrived" then
+            return true
+        elseif directRes == "stuck" and (os.clock() - startClock) < timeout then
+            local pRes = tryPathWalk()
+            if pRes == "arrived" then return true end
         end
         return false
     end
@@ -1872,6 +1964,7 @@ function F.StepPresentRunner()
     F.SpawnLoop(function()
         local savedReturnPos = hrp.Position
         local movedAway = false
+        local unreachablePresents = {}
 
         while Controller.Running and Config.AutoReturnPresents and not F.IsEndPhase() do
             char = State.CurrentCharacter or LocalPlayer.Character
@@ -1885,17 +1978,39 @@ function F.StepPresentRunner()
 
             heldList, groundList = scanPresents(presFolder, char, hrp.Position)
 
-            -- 1. If we hold < 3 and there are ground presents, go collect up to 3
+            -- 1. If we hold < 3 and there are ground presents, pick nearest non-blacklisted one across the map
             if #heldList < MAX_CARRY_PRESENTS and #groundList > 0 then
-                local target = groundList[1]
-                local targetModel = target.Model
+                local nowP = os.clock()
+                local target = nil
+                local bestDist = math.huge
+                for _, g in ipairs(groundList) do
+                    local mdl = g.Model
+                    local skipUntil = unreachablePresents[mdl]
+                    if mdl and mdl.Parent and (not skipUntil or nowP >= skipUntil)
+                        and mdl:GetAttribute("Outcome") == nil and mdl:GetAttribute("Held") ~= true then
+                        local d = (g.Pos - hrp.Position).Magnitude
+                        if d < bestDist then
+                            bestDist = d
+                            target = g
+                        end
+                    end
+                end
+                if not target then
+                    target = groundList[1]
+                end
+
+                local targetModel = target and target.Model
                 if targetModel and targetModel.Parent and targetModel:GetAttribute("Outcome") == nil and targetModel:GetAttribute("Held") ~= true then
                     movedAway = true
                     local tPos = getPresentPos(targetModel) or target.Pos
                     local reached = moveToTargetSmart(char, hrp, hum, tPos, tPos.Y - 0.4, Config.PresentMoveMode, function()
                         return not Controller.Running or not Config.AutoReturnPresents or F.IsEndPhase()
                             or not targetModel.Parent or targetModel:GetAttribute("Outcome") ~= nil or targetModel:GetAttribute("Held") == true
-                    end)
+                    end, 2.2)
+
+                    if not reached then
+                        unreachablePresents[targetModel] = os.clock() + 5.0
+                    end
 
                     -- Wait briefly on top of the present so server tick picks it up
                     if reached and targetModel.Parent and targetModel:GetAttribute("Outcome") == nil and targetModel:GetAttribute("Held") ~= true then
@@ -1913,7 +2028,7 @@ function F.StepPresentRunner()
                     heldList, groundList = scanPresents(presFolder, char, hrp.Position)
                     if #heldList >= MAX_CARRY_PRESENTS or (#heldList > 0 and targetModel.Parent and targetModel:GetAttribute("Held") ~= true) then
                         -- Fall through to tree deposit below
-                    elseif #groundList > 0 and #heldList < MAX_CARRY_PRESENTS then
+                    elseif #groundList > 0 and #heldList < MAX_CARRY_PRESENTS and reached then
                         continue
                     end
                 end
@@ -1932,7 +2047,7 @@ function F.StepPresentRunner()
 
                 movedAway = true
                 local ringOffsets = { 0, math.pi * 0.5, math.pi, math.pi * 1.5, math.pi * 0.25 }
-                local returnDeadline = os.clock() + 5.0
+                local returnDeadline = os.clock() + 14.0
                 for _, angOff in ipairs(ringOffsets) do
                     if os.clock() >= returnDeadline or not Controller.Running or not Config.AutoReturnPresents or F.IsEndPhase() then break end
                     heldList = scanPresents(presFolder, char, hrp.Position)
@@ -2120,10 +2235,12 @@ function F.StepDropSweep(now)
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     local hrpPos = hrp and hrp.Position or nil
 
-    local claimRange = F.GetDropPickupRange()
-    local infMagnet = (claimRange == math.huge)
+    local rawRange = F.GetDropPickupRange()
+    local infMagnet = (rawRange == math.huge)
     local mode = Config.DropCollectMode
     local remoteOnly = (mode == "Remote Only (Unsafe)" or mode == "Remote Only") or infMagnet
+    -- In Walk (Legit), keep claim range tight (<= 5.5 studs) so we physically walk close to drops instead of sniping far away
+    local claimRange = remoteOnly and rawRange or math.clamp(rawRange * 0.55, 4.0, 5.5)
 
     local coinCollect = State.Remotes.CoinCollect
     local gbCollect = State.Remotes.GingerbreadCollect
@@ -2261,22 +2378,23 @@ function F.StepDropSweep(now)
             end
 
             local curNow = os.clock()
-            local curRange = F.GetDropPickupRange()
-            if curRange == math.huge then
-                flushNearCoins(coinCollect, hrp.Position, true, curRange, curNow)
+            local rawRange = F.GetDropPickupRange()
+            if rawRange == math.huge then
+                flushNearCoins(coinCollect, hrp.Position, true, rawRange, curNow)
                 local rem = {}
-                collectNearPacedItems(State.PendingGingerbreads, Config.AutoCollectGingerbreads, gbCollect, false, hrp.Position, true, curRange, curNow, rem)
-                collectNearPacedItems(State.PendingMaterials, Config.AutoCollectMaterials, matCollect, true, hrp.Position, true, curRange, curNow, rem)
+                collectNearPacedItems(State.PendingGingerbreads, Config.AutoCollectGingerbreads, gbCollect, false, hrp.Position, true, rawRange, curNow, rem)
+                collectNearPacedItems(State.PendingMaterials, Config.AutoCollectMaterials, matCollect, true, hrp.Position, true, rawRange, curNow, rem)
                 if #rem > 0 then firePacedDropClaims(rem) end
                 break
             end
 
+            local curRange = math.clamp(rawRange * 0.55, 4.0, 5.5)
             local targetPos, dist = findNearestReadyDropPos(hrp.Position, curNow)
             if not targetPos then break end
 
             if dist > curRange then
                 movedAway = true
-                local stopDist = math.clamp(curRange - 1.5, 6.5, 11.5)
+                local stopDist = randFloat(1.8, 3.2)
                 local okWalk = moveToTargetSmart(char, hrp, hum, targetPos, targetPos.Y - 0.5, "Walk (Legit)", function()
                     return not Controller.Running or Config.DropCollectMode ~= "Walk (Legit)" or F.IsEndPhase() or State.PresentBusy
                 end, stopDist)
