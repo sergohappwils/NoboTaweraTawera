@@ -1,5 +1,3 @@
-wait(5)
-
 -- ============================================================================
 -- NTD 2 // AUTO & MACRO HUB (REWORKED)
 -- ============================================================================
@@ -177,6 +175,7 @@ local State = {
     UiReparented = false,
     SavedWalkSpeed = nil,
     Logs = {},
+    MatchLogs = {},
     LogsDirty = true,
     FilesDirty = true,
     StepsDirty = true,
@@ -270,16 +269,69 @@ function F.SpawnLoop(fn)
     return th
 end
 
+function F.ClearLogs()
+    table.clear(State.Logs)
+    table.clear(State.MatchLogs)
+    State.LogsDirty = true
+    if UI.LogLabel then
+        pcall(function()
+            UI.LogLabel.Text = ""
+        end)
+    end
+end
+
+function F.CopyMatchLog()
+    local text = (#State.MatchLogs > 0) and table.concat(State.MatchLogs, "\n") or ""
+    if text == "" then
+        F.SetStatus("No logs to copy")
+        return false, 0
+    end
+    local clipFn = (type(setclipboard) == "function" and setclipboard)
+        or (type(toclipboard) == "function" and toclipboard)
+        or (Clipboard and type(Clipboard.set) == "function" and Clipboard.set)
+    if clipFn then
+        local ok = pcall(clipFn, text)
+        if ok then
+            F.SetStatus("Copied " .. tostring(#State.MatchLogs) .. " log lines")
+            return true, #State.MatchLogs
+        end
+    end
+    if UI.LogLabel then
+        pcall(function()
+            UI.LogLabel.Text = text
+            UI.LogLabel:CaptureFocus()
+            UI.LogLabel.SelectionStart = 1
+            UI.LogLabel.CursorPosition = #text + 1
+        end)
+    end
+    F.SetStatus("Select & Ctrl+C (" .. tostring(#State.MatchLogs) .. " lines)")
+    return false, #State.MatchLogs
+end
+
 function F.Log(msg)
-    local line = os.date("%H:%M:%S") .. " | " .. tostring(msg)
+    local w = 0
+    local wt = 0
+    local cash = 0
+    pcall(function()
+        w = F.GetWave()
+        wt = F.GetWaveElapsed()
+        cash = F.GetCash()
+    end)
+    local line = string.format("%s [W%02d %.1fs | $%d] %s", os.date("%H:%M:%S"), w, wt, cash, tostring(msg))
+    table.insert(State.MatchLogs, line)
+    if #State.MatchLogs > 1500 then
+        table.remove(State.MatchLogs, 1)
+    end
     table.insert(State.Logs, 1, line)
-    if #State.Logs > 60 then
-        State.Logs[61] = nil
+    if #State.Logs > 80 then
+        State.Logs[81] = nil
     end
     State.LogsDirty = true
     if UI.LogLabel then
         pcall(function()
-            UI.LogLabel.Text = table.concat(State.Logs, "\n")
+            if not (UI.LogLabel:IsA("TextBox") and UI.LogLabel:IsFocused()) then
+                UI.LogLabel.Text = table.concat(State.Logs, "\n")
+            end
         end)
     end
 end
@@ -1018,7 +1070,8 @@ function F.BindWireListeners()
             elseif cmd == "Clear" then
                 table.clear(State.LiveTowers)
             elseif cmd == "Stun" and type(a1) == "table" and type(a2) == "number" then
-                local untilClk = os.clock() + a2
+                local spd = math.max(F.GetGameSpeed(), 1)
+                local untilClk = os.clock() + (a2 / spd)
                 for _, id in ipairs(a1) do
                     local t = State.LiveTowers[id]
                     if t then
@@ -1188,24 +1241,24 @@ function F.InitModulesAsync()
             State.Controllers.TowerAbilityController = safeReq(ctrlDir:FindFirstChild("TowerAbilityController"))
         end
 
-        -- Wait cleanly for initial snapshot / lanes / loadout so Wave 1 placements never miss
-        local waitDeadline = os.clock() + 6.0
+        -- Wait briefly for initial snapshot / lanes / loadout without stalling Wave 1 start
+        local waitDeadline = os.clock() + 3.0
         while Controller.Running and os.clock() < waitDeadline do
             local lanesReady = State.LanesLoaded or #F.GetLanes() > 0
             local loadoutReady = State.LoadoutLoaded or (type(LocalPlayer:GetAttribute("Loadout")) == "string" and LocalPlayer:GetAttribute("Loadout") ~= "")
             if lanesReady and loadoutReady and State.SnapshotLoaded then
                 break
             end
-            task.wait(0.04)
+            task.wait(0.02)
         end
 
         F.SyncTowersFromRenderer()
-        F.PrewarmPlacementCache()
         State.BindingsReady = true
         State.WakeMacro:Fire()
         F.SetStatus("Ready")
         F.Log("Modules, Lanes & Loadout Linked!")
 
+        task.spawn(F.PrewarmPlacementCache)
         F.TryAutoStartMacro()
     end)
 end
@@ -2853,14 +2906,32 @@ function F.GetEffectiveTimingMode()
     return choice or "Wave + Cash"
 end
 
-local function waitIfStunned(towerId)
+local function isTowerStunned(towerId)
+    local tr = State.Controllers.TowerRenderer
+    local trT = tr and type(tr.Towers) == "table" and tr.Towers[towerId]
+    local liveT = State.LiveTowers[towerId]
+    if trT then
+        if trT.Stun and trT.Stun.Done == false then
+            return true
+        end
+        if liveT then
+            liveT.StunUntil = 0
+        end
+        return false
+    end
+    return liveT and (liveT.StunUntil or 0) > os.clock() or false
+end
+
+local function waitIfStunned(towerId, maxWaitSec)
     if not Config.SmartAssist then return true end
+    local deadline = os.clock() + (maxWaitSec or 2.5)
     while Controller.Running and MacroState.IsPlaying and not F.IsEndPhase() do
         local t = State.LiveTowers[towerId]
         if not t or t.Selling then return false end
-        if (t.StunUntil or 0) <= os.clock() then return true end
+        if not isTowerStunned(towerId) then return true end
+        if os.clock() >= deadline then return true end
         F.SetStatus("Waiting (Stunned): " .. t.Name)
-        task.wait(0.08)
+        task.wait(0.06)
     end
     return false
 end
@@ -3024,13 +3095,14 @@ local function waitCashRushTimer(mode, cashReadyClock, actionLabel)
     if mode ~= "Cash Rush" then return true end
     local baseDelay = tonumber(Config.CashRushDelay) or 1.0
     if baseDelay <= 0 and not Config.HumanizeTiming then return true end
-    local waitSec = baseDelay + (Config.HumanizeTiming and randFloat(0.15, 0.55) or 0)
+    local extraJit = (Config.HumanizeTiming and baseDelay > 0) and randFloat(0.04, 0.14) or 0
+    local waitSec = baseDelay + extraJit
     local readyAt = math.max(cashReadyClock or os.clock(), MacroState.LastActionClock) + waitSec
     while os.clock() < readyAt and Controller.Running and MacroState.IsPlaying do
         if F.IsEndPhase() then return false end
-        local rem = math.max(0.1, readyAt - os.clock())
+        local rem = math.max(0.05, readyAt - os.clock())
         F.SetStatus(string.format("Cash Rush %s (%.1fs)", tostring(actionLabel or "Wait"), rem))
-        task.wait(math.min(0.10, rem))
+        task.wait(math.min(0.05, rem))
     end
     return Controller.Running and MacroState.IsPlaying and not F.IsEndPhase()
 end
@@ -3106,17 +3178,20 @@ function F.ExecuteMacroStep(step)
 
     local consts = State.Modules.Constants
     local minPace = Config.HumanizeTiming
-        and randFloat(0.32, 0.60)
-        or math.max((consts and consts.TOWER_ACTION_COOLDOWN) or 0.05, 0.06)
+        and randFloat(0.08, 0.18)
+        or math.max((consts and consts.TOWER_ACTION_COOLDOWN) or 0.05, 0.05)
     local since = os.clock() - MacroState.LastActionClock
     if since < minPace then task.wait(minPace - since) end
+
+    local stepIdx = MacroState.CurrentStep
+    local totalSteps = #MacroState.Steps
 
     if step.action == "move" then
         local pArr = step.pos or { 0, 0, 0 }
         local targetPos = Vector3.new(tonumber(pArr[1]) or 0, tonumber(pArr[2]) or 0, tonumber(pArr[3]) or 0)
         while Controller.Running and MacroState.IsPlaying and not F.IsEndPhase() and (State.PresentBusy or State.DropBusy) do
             F.SetStatus("Move wait (collecting)")
-            task.wait(0.15)
+            task.wait(0.10)
         end
         if not Controller.Running or not MacroState.IsPlaying or F.IsEndPhase() then return false end
         local char = State.CurrentCharacter or LocalPlayer.Character
@@ -3124,9 +3199,11 @@ function F.ExecuteMacroStep(step)
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         if not (char and hrp and hum) then return false end
         if math.sqrt((hrp.Position.X - targetPos.X)^2 + (hrp.Position.Z - targetPos.Z)^2) <= 4.0 then
+            F.Log(string.format("Step %d/%d MOVE skipped (already near %.1f,%.1f)", stepIdx, totalSteps, targetPos.X, targetPos.Z))
             return true
         end
         F.SetStatus(string.format("Walking to (%.0f, %.0f)", targetPos.X, targetPos.Z))
+        F.Log(string.format("Step %d/%d MOVE -> (%.1f, %.1f, %.1f)", stepIdx, totalSteps, targetPos.X, targetPos.Y, targetPos.Z))
         moveToTargetSmart(char, hrp, hum, targetPos, targetPos.Y - 1.5, "Walk (Legit)", function()
             return not MacroState.IsPlaying or F.IsEndPhase() or State.PresentBusy or State.DropBusy
         end, 2.5)
@@ -3135,13 +3212,19 @@ function F.ExecuteMacroStep(step)
     elseif step.action == "clear_obstacle" then
         local obs, obsId = findMatchingObstacle(step)
         if not obs or not obsId then
+            F.Log(string.format("Step %d/%d OBS #%s already cleared", stepIdx, totalSteps, tostring(step.obstacleId or "?")))
             return true
         end
         local price = F.GetObstaclePrice(obs)
+        local loggedWait = false
         while Controller.Running and MacroState.IsPlaying and not F.IsEndPhase() and F.GetCash() < price do
             if obs:GetAttribute("Clearing") == true or not obs.Parent then return true end
+            if not loggedWait then
+                loggedWait = true
+                F.Log(string.format("Step %d/%d WAIT $%d for Clear Obs #%d", stepIdx, totalSteps, price, obsId))
+            end
             F.SetStatus(string.format("Need $%d Clear Obstacle", price))
-            waitBriefWake(0.10)
+            waitBriefWake(0.05)
             obs, obsId = findMatchingObstacle(step)
             if not obs or not obsId then return true end
             price = F.GetObstaclePrice(obs)
@@ -3154,10 +3237,10 @@ function F.ExecuteMacroStep(step)
         MacroState.LastActionClock = os.clock()
         local ok, res, extra = F.ClearObstacleById(obsId)
         if ok and res == true then
-            F.Log("Cleared recorded obstacle #" .. tostring(obsId) .. " ($" .. tostring(price) .. ")")
+            F.Log(string.format("Step %d/%d CLEARED OBS #%d ($%d)", stepIdx, totalSteps, obsId, price))
             return true
         end
-        logStepReject("ClearObstacle #" .. tostring(obsId), res, extra)
+        logStepReject(string.format("Step %d/%d ClearObs #%d", stepIdx, totalSteps, obsId), res, extra)
         return false
     end
 
@@ -3173,6 +3256,7 @@ function F.ExecuteMacroStep(step)
         local canMore = F.CanPlaceMoreOf(step.tower)
         if not canMore then
             F.SetStatus("Limit reached: " .. step.tower .. " (skip)")
+            F.Log(string.format("Step %d/%d PLACE %s skipped (limit reached)", stepIdx, totalSteps, tostring(step.tower)))
             return true
         end
 
@@ -3180,14 +3264,20 @@ function F.ExecuteMacroStep(step)
         local isSandbox = F.IsSandbox()
         if not slotIdx and not isSandbox then
             F.SetStatus("Not in loadout: " .. tostring(step.tower))
-            task.wait(0.3)
+            logStepReject(string.format("Step %d/%d Place %s", stepIdx, totalSteps, tostring(step.tower)), false, "Not in loadout")
+            task.wait(0.25)
             return false
         end
 
         local price = (def and ts and ts.placeCost(def, (slotInfo and slotInfo.Level) or 1, slotInfo and slotInfo.Variant)) or (tonumber(step.cost) or 0)
+        local loggedWait = false
         while Controller.Running and MacroState.IsPlaying and not F.IsEndPhase() and F.GetCash() < price do
+            if not loggedWait then
+                loggedWait = true
+                F.Log(string.format("Step %d/%d WAIT $%d to Place %s (#%s)", stepIdx, totalSteps, price, step.tower, tostring(step.unitId)))
+            end
             F.SetStatus(string.format("Need $%d Place %s", price, step.tower))
-            waitBriefWake(0.10)
+            waitBriefWake(0.05)
         end
         if not waitCashRushTimer(mode, os.clock(), "Place " .. step.tower) then return false end
 
@@ -3196,7 +3286,8 @@ function F.ExecuteMacroStep(step)
         local finalPos = findNearestValidMacroPos(step.tower, rawPos)
         if not finalPos then
             F.SetStatus("Waiting tile for " .. step.tower)
-            task.wait(hDelay(0.25, 0.45, 0.15))
+            logStepReject(string.format("Step %d/%d Place %s", stepIdx, totalSteps, step.tower), false, "No valid tile near raw pos")
+            task.wait(hDelay(0.15, 0.30, 0.08))
             return false
         end
 
@@ -3207,6 +3298,7 @@ function F.ExecuteMacroStep(step)
 
         F.SetStatus("Placing " .. step.tower)
         MacroState.LastActionClock = os.clock()
+        local t0 = os.clock()
         local ok, res, extra
         if slotIdx then
             ok, res, extra = F.InvokeEconomy(placeRemote, slotIdx, finalPos)
@@ -3215,14 +3307,14 @@ function F.ExecuteMacroStep(step)
         end
 
         if not (ok and res) then
-            logStepReject("Place " .. tostring(step.tower), res, extra)
+            logStepReject(string.format("Step %d/%d Place %s (#%s)", stepIdx, totalSteps, tostring(step.tower), tostring(step.unitId)), res, extra)
             if Config.SmartAssist and type(extra) == "string" and extra:lower():find("obstacle", 1, true) and def then
                 local pr = State.Modules.PlacementRules
                 local tSz = (pr and pr.tileSizeFor) and pr.tileSizeFor(def.Footprint) or 2
                 for _, obs in ipairs(F.FindObstaclesBlockingPos(finalPos, tSz)) do
                     if F.GetCash() >= obs.Price then
                         F.ClearObstacleById(obs.Id)
-                        task.wait(hDelay(0.35, 0.65, 0.12))
+                        task.wait(hDelay(0.18, 0.35, 0.08))
                     end
                 end
             end
@@ -3244,16 +3336,23 @@ function F.ExecuteMacroStep(step)
             end
             if bestId then
                 MacroState.PlayUnitMap[step.unitId] = bestId
+                F.Log(string.format("Step %d/%d PLACED %s (#%s -> tid=%d) @(%.1f,%.1f,%.1f) $%d (%dms)",
+                    stepIdx, totalSteps, step.tower, tostring(step.unitId), bestId,
+                    finalPos.X, finalPos.Y, finalPos.Z, price, math.round((os.clock() - t0) * 1000)))
                 return true
             end
             task.wait(0.02)
         end
+        logStepReject(string.format("Step %d/%d Place %s", stepIdx, totalSteps, step.tower), false, "Placed remote ok but LiveTowers sync timeout")
         return false
 
     elseif step.action == "upgrade" then
         if MacroState.SoldUnits[step.unitId] then return true end
         local tid = MacroState.PlayUnitMap[step.unitId] or findFallbackTowerId(step)
-        if not tid then return false end
+        if not tid then
+            logStepReject(string.format("Step %d/%d Upg %s (#%s)", stepIdx, totalSteps, tostring(step.tower), tostring(step.unitId)), false, "Target tower not mapped/found")
+            return false
+        end
         MacroState.PlayUnitMap[step.unitId] = tid
 
         local t = State.LiveTowers[tid]
@@ -3262,8 +3361,10 @@ function F.ExecuteMacroStep(step)
 
         local maxL = (def and ts and ts.maxLevel(def)) or 99
         local targetLvl = math.min(tonumber(step.targetLevel) or ((t.Upgrade or 1) + 1), maxL)
+        local loggedCashWait = false
+        local loggedLockWait = ""
         while Controller.Running and MacroState.IsPlaying and not F.IsEndPhase() do
-            if not waitIfStunned(tid) then return false end
+            F.SyncTowersFromRenderer()
             t = State.LiveTowers[tid]
             if not t or t.Selling then return false end
             if (t.Upgrade or 1) >= targetLvl then return true end
@@ -3278,28 +3379,45 @@ function F.ExecuteMacroStep(step)
             end
 
             while Controller.Running and MacroState.IsPlaying and not F.IsEndPhase() and F.GetCash() < cost do
+                if not loggedCashWait then
+                    loggedCashWait = true
+                    F.Log(string.format("Step %d/%d WAIT $%d Upg %s (#%s tid=%d) -> Lv%d",
+                        stepIdx, totalSteps, cost, t.Name, tostring(step.unitId), tid, (t.Upgrade or 1) + 1))
+                end
                 F.SetStatus(string.format("Need $%d Upg %s -> Lv%d", cost, t.Name, (t.Upgrade or 1) + 1))
-                waitBriefWake(0.10)
+                waitBriefWake(0.05)
             end
             if not waitCashRushTimer(mode, os.clock(), "Upg " .. t.Name) then return false end
 
             local prevUpg = t.Upgrade or 1
+            local t0 = os.clock()
             F.SetStatus(string.format("Upgrading %s -> Lv%d", t.Name, prevUpg + 1))
             MacroState.LastActionClock = os.clock()
             local ok, res, extra = F.InvokeEconomy(actionRemote, "Upgrade", tid)
             if not (ok and res) then
-                logStepReject("Upgrade " .. t.Name, res, extra)
-                return false
+                local reasonStr = tostring(extra or res or "unknown")
+                if loggedLockWait ~= reasonStr then
+                    loggedLockWait = reasonStr
+                    F.Log(string.format("Step %d/%d LOCKED/WAIT Upg %s (#%s tid=%d -> Lv%d): %s",
+                        stepIdx, totalSteps, t.Name, tostring(step.unitId), tid, prevUpg + 1, reasonStr))
+                end
+                F.SetStatus(string.format("Wait Unlock (%s): %s", reasonStr, t.Name))
+                task.wait(hDelay(0.14, 0.25, 0.08))
+            else
+                loggedLockWait = ""
+                local waitEnd = os.clock() + 1.8
+                while os.clock() < waitEnd and Controller.Running and MacroState.IsPlaying do
+                    F.SyncTowersFromRenderer()
+                    local live = State.LiveTowers[tid]
+                    if live and (live.Upgrade or 1) > prevUpg then break end
+                    task.wait(0.02)
+                end
+                local afterT = State.LiveTowers[tid]
+                F.Log(string.format("Step %d/%d UPGRADED %s (#%s tid=%d) Lv%d -> Lv%d ($%d, %dms)",
+                    stepIdx, totalSteps, t.Name, tostring(step.unitId), tid,
+                    prevUpg, (afterT and afterT.Upgrade) or (prevUpg + 1), cost, math.round((os.clock() - t0) * 1000)))
+                task.wait(hDelay(0.05, 0.12, 0.03))
             end
-
-            local waitEnd = os.clock() + 1.8
-            while os.clock() < waitEnd and Controller.Running and MacroState.IsPlaying do
-                F.SyncTowersFromRenderer()
-                local live = State.LiveTowers[tid]
-                if live and (live.Upgrade or 1) > prevUpg then break end
-                task.wait(0.02)
-            end
-            task.wait(hDelay(0.32, 0.60, 0.06))
         end
         return false
 
@@ -3310,7 +3428,7 @@ function F.ExecuteMacroStep(step)
         local t = State.LiveTowers[tid]
         local def = t and td and td[t.Name]
         if not t or (def and ts and not ts.fights(def)) then return true end
-        if not waitIfStunned(tid) then return false end
+        if not waitIfStunned(tid, 1.5) then return false end
 
         local desired = tostring(step.target or "First")
         for _ = 1, 4 do
@@ -3318,10 +3436,14 @@ function F.ExecuteMacroStep(step)
             if not t or t.Selling or t.Targeting == desired then break end
             MacroState.LastActionClock = os.clock()
             F.InvokeEconomy(actionRemote, "Target", tid)
-            task.wait(hDelay(0.32, 0.60, 0.06))
+            task.wait(hDelay(0.06, 0.14, 0.04))
         end
         local finalT = State.LiveTowers[tid]
-        return finalT and finalT.Targeting == desired
+        if finalT and finalT.Targeting == desired then
+            F.Log(string.format("Step %d/%d TARGET %s (#%s tid=%d) -> %s", stepIdx, totalSteps, t.Name, tostring(step.unitId), tid, desired))
+            return true
+        end
+        return false
 
     elseif step.action == "sell" then
         if MacroState.SoldUnits[step.unitId] then return true end
@@ -3330,7 +3452,7 @@ function F.ExecuteMacroStep(step)
             MacroState.SoldUnits[step.unitId] = true
             return true
         end
-        if not waitIfStunned(tid) then return false end
+        if not waitIfStunned(tid, 1.5) then return false end
         if not waitCashRushTimer(mode, os.clock(), "Sell " .. tostring(step.tower)) then return false end
         F.SetStatus("Selling " .. tostring(step.tower))
         MacroState.LastActionClock = os.clock()
@@ -3338,9 +3460,10 @@ function F.ExecuteMacroStep(step)
         if ok and res then
             MacroState.SoldUnits[step.unitId] = true
             MacroState.PlayUnitMap[step.unitId] = nil
+            F.Log(string.format("Step %d/%d SOLD %s (#%s tid=%d)", stepIdx, totalSteps, tostring(step.tower), tostring(step.unitId), tid))
             return true
         end
-        logStepReject("Sell " .. tostring(step.tower), res, extra)
+        logStepReject(string.format("Step %d/%d Sell %s", stepIdx, totalSteps, tostring(step.tower)), res, extra)
         return false
 
     elseif step.action == "ability" then
@@ -3427,7 +3550,7 @@ function F.StartPlayback()
                     MacroState.PlaybackStepArrive = F.GetMatchElapsed()
                     State.StepsDirty = true
                 else
-                    task.wait(hDelay(0.45, 0.85, 0.12))
+                    task.wait(hDelay(0.18, 0.35, 0.08))
                 end
             end
         end
@@ -3524,6 +3647,8 @@ function F.StartMainLoops()
                     table.clear(State.PendingCoins)
                     table.clear(State.PendingGingerbreads)
                     table.clear(State.PendingMaterials)
+                    F.ClearLogs()
+                    F.Log("New match started (logs cleared)")
                     F.PrewarmPlacementCache()
                     F.TryAutoStartMacro()
                 end
@@ -4313,10 +4438,11 @@ local function buildUnitsTab(tabUnits)
 
     local cardLogs = UIHelpers.makeCard(tabUnits, 3, "Event Log")
     UIHelpers.addButtonRow(cardLogs, 1, {
+        { Text = "Copy Match Log", Color = Theme.Accent, TextColor = Theme.Bg, Callback = function()
+            F.CopyMatchLog()
+        end },
         { Text = "Clear Log", Color = Theme.Input, Callback = function()
-            table.clear(State.Logs)
-            State.LogsDirty = true
-            if UI.LogLabel then UI.LogLabel.Text = "" end
+            F.ClearLogs()
         end },
     }, 22)
 
@@ -4334,20 +4460,23 @@ local function buildUnitsTab(tabUnits)
     makePad(logScroll, 6, 8, 4, 4)
     makeList(logScroll, 2)
 
-    local logLbl = Instance.new("TextLabel")
-    logLbl.LayoutOrder = 1
-    logLbl.Size = UDim2.new(1, -8, 0, 0)
-    logLbl.AutomaticSize = Enum.AutomaticSize.Y
-    logLbl.BackgroundTransparency = 1
-    logLbl.Font = Enum.Font.Code
-    logLbl.TextSize = 10
-    logLbl.TextXAlignment = Enum.TextXAlignment.Left
-    logLbl.TextYAlignment = Enum.TextYAlignment.Top
-    logLbl.TextWrapped = true
-    logLbl.TextColor3 = Theme.SubText
-    logLbl.Text = table.concat(State.Logs, "\n")
-    logLbl.Parent = logScroll
-    UI.LogLabel = logLbl
+    local logBox = Instance.new("TextBox")
+    logBox.LayoutOrder = 1
+    logBox.Size = UDim2.new(1, -8, 0, 0)
+    logBox.AutomaticSize = Enum.AutomaticSize.Y
+    logBox.BackgroundTransparency = 1
+    logBox.Font = Enum.Font.Code
+    logBox.TextSize = 10
+    logBox.TextXAlignment = Enum.TextXAlignment.Left
+    logBox.TextYAlignment = Enum.TextYAlignment.Top
+    logBox.TextWrapped = true
+    logBox.MultiLine = true
+    logBox.TextEditable = false
+    logBox.ClearTextOnFocus = false
+    logBox.TextColor3 = Theme.SubText
+    logBox.Text = table.concat(State.Logs, "\n")
+    logBox.Parent = logScroll
+    UI.LogLabel = logBox
 end
 
 function F.BuildUI()
@@ -4660,8 +4789,10 @@ function F.StartUILoop()
             if State.StepsDirty and UI.RefreshSteps then pcall(UI.RefreshSteps) end
             if State.LogsDirty and UI.LogLabel then
                 pcall(function()
-                    State.LogsDirty = false
-                    UI.LogLabel.Text = table.concat(State.Logs, "\n")
+                    if not (UI.LogLabel:IsA("TextBox") and UI.LogLabel:IsFocused()) then
+                        State.LogsDirty = false
+                        UI.LogLabel.Text = table.concat(State.Logs, "\n")
+                    end
                 end)
             end
             task.wait(0.20)
