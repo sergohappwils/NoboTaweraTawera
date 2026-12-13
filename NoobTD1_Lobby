@@ -52,9 +52,12 @@ local mySeq = (ENV.__NTD2_LOBBY_SEQ or 0) + 1
 ENV.__NTD2_LOBBY_SEQ = mySeq
 
 if ENV.NTD2LobbyHub and type(ENV.NTD2LobbyHub.Unload) == "function" then
+    local prevInternal = ENV.__NTD2_INTERNAL_UNLOAD
+    ENV.__NTD2_INTERNAL_UNLOAD = true
     pcall(function()
         ENV.NTD2LobbyHub:Unload()
     end)
+    ENV.__NTD2_INTERNAL_UNLOAD = prevInternal
 end
 
 local Controller = {
@@ -80,6 +83,7 @@ local LOADER_SETTINGS_PATH = ROOT_FOLDER .. "/loader_settings.json"
 local STARTUP_DELAY_PATH = ROOT_FOLDER .. "/startup_delay.txt"
 local KICK_LOG_PATH = ROOT_FOLDER .. "/kick_log.txt"
 local LOADER_CACHE_PATH = CACHE_FOLDER .. "/loader_cache.luau"
+local LOADER_URL = "https://raw.githubusercontent.com/sergohappwils/NoboTaweraTawera/refs/heads/main/NoobTD1_Loader"
 
 local function getConfigPath()
     local uid = LocalPlayer and LocalPlayer.UserId or 0
@@ -282,6 +286,9 @@ function F.SyncLoaderSettings(writeOut)
         local existing = readJsonWithBackup(LOADER_SETTINGS_PATH) or {}
         if writeOut then
             existing.autoExecute = Config.AutoExecuteOnTP == true
+            if type(existing.userUnloaded) ~= "boolean" then
+                existing.userUnloaded = ENV.__NTD2_USER_UNLOADED == true
+            end
             local okE, encoded = pcall(S.HttpService.JSONEncode, S.HttpService, existing)
             if okE and type(encoded) == "string" then
                 atomicWriteFile(LOADER_SETTINGS_PATH, encoded)
@@ -295,7 +302,22 @@ function F.SyncLoaderSettings(writeOut)
 
     pcall(function()
         if isfile and writefile and not isfile(STARTUP_DELAY_PATH) then
-            writefile(STARTUP_DELAY_PATH, "3")
+            writefile(STARTUP_DELAY_PATH, "1")
+        end
+    end)
+end
+
+function F.MarkUserUnloaded()
+    ENV.__NTD2_USER_UNLOADED = true
+    pcall(function()
+        local existing = readJsonWithBackup(LOADER_SETTINGS_PATH) or {}
+        if type(existing.autoExecute) ~= "boolean" then
+            existing.autoExecute = Config.AutoExecuteOnTP == true
+        end
+        existing.userUnloaded = true
+        local okE, encoded = pcall(S.HttpService.JSONEncode, S.HttpService, existing)
+        if okE and type(encoded) == "string" then
+            atomicWriteFile(LOADER_SETTINGS_PATH, encoded)
         end
     end)
 end
@@ -431,7 +453,13 @@ end
 
 function F.ArmTeleportReload()
     if not Config.AutoExecuteOnTP then return end
+    if ENV.__NTD2_USER_UNLOADED then return end
     if ENV.__NTD2_TP_ARMED then return end
+
+    local settings = readJsonWithBackup(LOADER_SETTINGS_PATH)
+    if type(settings) == "table" and settings.userUnloaded == true then
+        return
+    end
 
     local qot = (type(queue_on_teleport) == "function" and queue_on_teleport)
         or (type(queueonteleport) == "function" and queueonteleport)
@@ -449,11 +477,32 @@ function F.ArmTeleportReload()
         end
     end)
 
+    if not payload then
+        local cbUrl = LOADER_URL .. "?cb=" .. tostring(os.time())
+        payload = string.format([[
+pcall(function()
+    local e = (type(getgenv) == "function" and getgenv()) or _G
+    if e.__NTD2_USER_UNLOADED then return end
+    e.__NTD2_FROM_TP = true
+    local hs = game:GetService("HttpService")
+    if isfile and readfile and isfile(%q) then
+        local okD, dec = pcall(hs.JSONDecode, hs, readfile(%q))
+        if okD and type(dec) == "table" and (dec.userUnloaded == true or dec.autoExecute == false) then return end
+    end
+    local ok, body = pcall(game.HttpGet, game, %q)
+    if ok and type(body) == "string" and #body > 40 then
+        local fn = loadstring(body)
+        if fn then fn() end
+    end
+end)
+]], LOADER_SETTINGS_PATH, LOADER_SETTINGS_PATH, cbUrl)
+    end
+
     if payload then
         local ok = pcall(qot, payload)
         if ok then
             ENV.__NTD2_TP_ARMED = true
-            F.Log("Armed queue_on_teleport from loader_cache")
+            F.Log("Armed queue_on_teleport")
         end
     end
 end
@@ -2273,6 +2322,10 @@ function Controller:Unload()
     State.PartyBusy = false
     State.IdleNudgeBusy = false
 
+    if not ENV.__NTD2_INTERNAL_UNLOAD then
+        F.MarkUserUnloaded()
+    end
+
     pcall(function()
         local char = State.CurrentCharacter or LocalPlayer.Character
         local hum = char and char:FindFirstChildOfClass("Humanoid")
@@ -2299,6 +2352,30 @@ function Controller:Unload()
         pcall(function() UI.ScreenGui:Destroy() end)
         UI.ScreenGui = nil
     end
+
+    pcall(function()
+        if type(gethui) == "function" then
+            local okH, hui = pcall(gethui)
+            if okH and typeof(hui) == "Instance" then
+                for _, inst in ipairs(hui:GetChildren()) do
+                    if isLobbyHubGui(inst) then inst:Destroy() end
+                end
+            end
+        end
+    end)
+    pcall(function()
+        for _, inst in ipairs(S.CoreGui:GetChildren()) do
+            if isLobbyHubGui(inst) then inst:Destroy() end
+        end
+    end)
+    pcall(function()
+        local pg = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        if pg then
+            for _, inst in ipairs(pg:GetChildren()) do
+                if isLobbyHubGui(inst) then inst:Destroy() end
+            end
+        end
+    end)
 
     if ENV.NTD2LobbyHub == self then
         ENV.NTD2LobbyHub = nil
