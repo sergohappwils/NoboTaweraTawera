@@ -1818,11 +1818,12 @@ local function moveToTargetSmart(char, hrp, hum, targetXZ, floorFallbackY, mode,
         local initDist = (destPos - hrp.Position).Magnitude
         local timeout = math.clamp((initDist / math.max(hum.WalkSpeed, 16)) * 1.5 + 3.5, 4.0, 22.0)
 
-        local function walkDirectSegment(segTarget, segDeadline)
+        local function walkDirectSegment(segTarget, segDeadline, segRadiusSq)
             local lastPos = hrp.Position
             local lastProgressClock = os.clock()
             local nextMoveIssue = 0
             local sidestepCount = 0
+            local reachSq = segRadiusSq or stopRadiusSq
 
             while Controller.Running and hrp and hrp.Parent and hum and hum.Parent do
                 if shouldAbortFn and shouldAbortFn() then
@@ -1837,7 +1838,7 @@ local function moveToTargetSmart(char, hrp, hum, targetXZ, floorFallbackY, mode,
                 end
                 local sdx = segTarget.X - cur.X
                 local sdz = segTarget.Z - cur.Z
-                if (sdx * sdx + sdz * sdz) <= math.max(stopRadiusSq, 6.25) then
+                if (sdx * sdx + sdz * sdz) <= reachSq then
                     return "segment"
                 end
                 local now = os.clock()
@@ -1847,10 +1848,10 @@ local function moveToTargetSmart(char, hrp, hum, targetXZ, floorFallbackY, mode,
 
                 if now >= nextMoveIssue then
                     pcall(hum.MoveTo, hum, segTarget)
-                    nextMoveIssue = now + randFloat(0.22, 0.35)
+                    nextMoveIssue = now + 1.2
                 end
 
-                if (cur - lastPos).Magnitude >= 0.45 then
+                if (cur - lastPos).Magnitude >= 0.40 then
                     lastPos = cur
                     lastProgressClock = now
                 elseif (now - lastProgressClock) >= 0.50 then
@@ -1871,7 +1872,7 @@ local function moveToTargetSmart(char, hrp, hum, targetXZ, floorFallbackY, mode,
                     end
                     pcall(hum.MoveTo, hum, segTarget)
                 end
-                task.wait(0.05)
+                task.wait(0.03)
             end
             return "abort"
         end
@@ -1882,7 +1883,7 @@ local function moveToTargetSmart(char, hrp, hum, targetXZ, floorFallbackY, mode,
                     AgentRadius = 2.0,
                     AgentHeight = 5,
                     AgentCanJump = true,
-                    WaypointSpacing = 4,
+                    WaypointSpacing = 7.5,
                 })
                 p:ComputeAsync(hrp.Position, destPos)
                 return p
@@ -1901,7 +1902,8 @@ local function moveToTargetSmart(char, hrp, hum, targetXZ, floorFallbackY, mode,
                 if wps[i].Action == Enum.PathWaypointAction.Jump then
                     hum.Jump = true
                 end
-                local res = walkDirectSegment(wps[i].Position, os.clock() + 4.5)
+                local wpReachSq = (i < #wps) and 17.64 or math.max(stopRadiusSq, 6.25)
+                local res = walkDirectSegment(wps[i].Position, os.clock() + 4.5, wpReachSq)
                 if res == "arrived" then
                     return "arrived"
                 elseif res == "abort" then
@@ -2252,8 +2254,8 @@ function F.StepDropSweep(now)
     local infMagnet = (rawRange == math.huge)
     local mode = Config.DropCollectMode
     local remoteOnly = (mode == "Remote Only (Unsafe)" or mode == "Remote Only") or infMagnet
-    -- In Walk (Legit), walk close to drops (1.4-2.6 studs) and claim within 5.2-6.8 studs XZ so scattered coins still register
-    local claimRange = remoteOnly and rawRange or math.clamp(rawRange * 0.65, 5.2, 6.8)
+    -- In Walk (Legit), keep claim range tight (3.4 studs XZ) so we physically walk right up to nearby drops too
+    local claimRange = remoteOnly and rawRange or 3.4
 
     local coinCollect = State.Remotes.CoinCollect
     local gbCollect = State.Remotes.GingerbreadCollect
@@ -2401,13 +2403,13 @@ function F.StepDropSweep(now)
                 break
             end
 
-            local curRange = math.clamp(rawRange * 0.65, 5.2, 6.8)
+            local curRange = 3.4
             local targetPos, dist, targetItem = findNearestReadyDropPos(hrp.Position, curNow)
             if not targetPos then break end
 
-            if dist > 2.6 then
+            if dist > 2.2 then
                 movedAway = true
-                local stopDist = randFloat(1.4, 2.6)
+                local stopDist = randFloat(1.0, 2.0)
                 local okWalk = moveToTargetSmart(char, hrp, hum, targetPos, targetPos.Y - 0.5, "Walk (Legit)", function()
                     return not Controller.Running or Config.DropCollectMode ~= "Walk (Legit)" or F.IsEndPhase() or State.PresentBusy
                 end, stopDist)
