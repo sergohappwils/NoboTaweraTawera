@@ -17,6 +17,7 @@ local S = {
     CoreGui = game:GetService("CoreGui"),
     GuiService = game:GetService("GuiService"),
     TeleportService = game:GetService("TeleportService"),
+    PathfindingService = game:GetService("PathfindingService"),
 }
 
 local RNG = Random.new(math.floor((os.clock() % 1000) * 1000000) + os.time())
@@ -852,12 +853,13 @@ function F.SelectTargetPad()
         if child:IsA("Model") and child:FindFirstChild("Zone") then
             local teleporting = child:GetAttribute("Teleporting") == true
             local kicked = isUserInListAttr(child, "Kicked", myId)
+            local doorsOpen = child:GetAttribute("DoorsOpen") ~= false
             if not teleporting and not kicked then
                 local members = parsePadMembers(child)
                 local maxP = child:GetAttribute("MaxPlayers") or State.LobbyConstants.MAX_PARTY
-                if #members == 0 then
+                if #members == 0 and doorsOpen then
                     table.insert(emptyPads, child)
-                elseif not Config.SoloOnly and #members < maxP and child:GetAttribute("Phase") == "Ready" then
+                elseif not Config.SoloOnly and doorsOpen and #members < maxP and child:GetAttribute("Phase") == "Ready" then
                     local friendsOnly = child:GetAttribute("FriendsOnly") == true
                     local leaderId = child:GetAttribute("LeaderId")
                     local okFriend = true
@@ -873,11 +875,22 @@ function F.SelectTargetPad()
         end
     end
 
+    local char = State.CurrentCharacter or LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local refPos = hrp and hrp.Position or nil
+
     if #emptyPads > 0 then
-        table.sort(emptyPads, function(a, b) return a.Name < b.Name end)
-        if Config.HumanizeTiming and #emptyPads > 1 then
-            return emptyPads[RNG:NextInteger(1, #emptyPads)], false
+        if refPos then
+            table.sort(emptyPads, function(a, b)
+                local za = a:FindFirstChild("Zone")
+                local zb = b:FindFirstChild("Zone")
+                local da = za and (za.Position - refPos).Magnitude or math.huge
+                local db = zb and (zb.Position - refPos).Magnitude or math.huge
+                return da < db
+            end)
+            return emptyPads[1], false
         end
+        table.sort(emptyPads, function(a, b) return a.Name < b.Name end)
         return emptyPads[1], false
     end
 
@@ -889,15 +902,106 @@ function F.SelectTargetPad()
     return nil, false
 end
 
+local function getPadApproachData(pad, zone)
+    local zonePos = zone.Position
+    local doorPos = nil
+    local arrowSum = Vector3.zero
+    local arrowCount = 0
+
+    local elevObj = pad:FindFirstChild("Elevator")
+    local elevModel = elevObj and elevObj:IsA("ObjectValue") and elevObj.Value or nil
+    if elevModel then
+        local doorBlock = elevModel:FindFirstChild("DoorBlock") or elevModel:FindFirstChild("Entrance")
+        if doorBlock and doorBlock:IsA("BasePart") then
+            doorPos = doorBlock.Position
+        end
+        for _, ch in ipairs(elevModel:GetChildren()) do
+            if ch.Name == "Arrow" and ch:IsA("BasePart") then
+                arrowSum += ch.Position
+                arrowCount += 1
+            end
+        end
+    end
+
+    local outVec = nil
+    if doorPos then
+        local flat = Vector3.new(doorPos.X - zonePos.X, 0, doorPos.Z - zonePos.Z)
+        if flat.Magnitude > 0.5 then
+            outVec = flat.Unit
+        end
+    end
+    if not outVec and arrowCount > 0 then
+        local avgArrow = arrowSum / arrowCount
+        local flat = Vector3.new(avgArrow.X - zonePos.X, 0, avgArrow.Z - zonePos.Z)
+        if flat.Magnitude > 0.5 then
+            outVec = flat.Unit
+        end
+    end
+    if not outVec then
+        local lookFlat = Vector3.new(zone.CFrame.LookVector.X, 0, zone.CFrame.LookVector.Z)
+        outVec = lookFlat.Magnitude > 0.2 and lookFlat.Unit or Vector3.new(0, 0, 1)
+    end
+
+    local anchorDoor = doorPos or (zonePos + outVec * 5)
+    local approachPos = anchorDoor + outVec * 9.5
+    return approachPos, anchorDoor, outVec
+end
+
+local function walkSegment(hum, getHrp, targetPos, pad, isAbortFn, timeoutSec)
+    local deadline = os.clock() + (timeoutSec or 10)
+    local hrp = getHrp()
+    if not hrp then return false, "Character lost" end
+    local lastPos = hrp.Position
+    local lastMoveAt = os.clock()
+    local nextReissueAt = 0
+
+    while Controller.Running and os.clock() < deadline do
+        hrp = getHrp()
+        if not hrp or not hum or hum.Health <= 0 then
+            return false, "Character lost"
+        end
+        local abort, why = isAbortFn(hrp)
+        if abort then
+            return true, why
+        end
+        local flatDist = Vector3.new(hrp.Position.X - targetPos.X, 0, hrp.Position.Z - targetPos.Z).Magnitude
+        if flatDist <= 2.2 then
+            return true, "reached"
+        end
+
+        local now = os.clock()
+        if now >= nextReissueAt then
+            pcall(hum.MoveTo, hum, targetPos)
+            nextReissueAt = now + randFloat(0.25, 0.40)
+        end
+
+        if (hrp.Position - lastPos).Magnitude > 0.45 then
+            lastPos = hrp.Position
+            lastMoveAt = now
+        elseif now - lastMoveAt >= 0.60 then
+            hum.Jump = true
+            lastMoveAt = now
+            pcall(hum.MoveTo, hum, targetPos)
+        end
+        task.wait(0.08)
+    end
+    return false, "segment_timeout"
+end
+
 function F.WalkToPadZone(pad, timeoutSec)
     local zone = pad and pad:FindFirstChild("Zone")
     if not (zone and zone:IsA("BasePart")) then
         return false, "Pad Zone missing"
     end
 
-    local char = State.CurrentCharacter or LocalPlayer.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local function getChar()
+        local char = State.CurrentCharacter or LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        return hrp, hum
+    end
+
+    local hrp, hum = getChar()
     if not (hrp and hum and hum.Health > 0) then
         return false, "Character not ready"
     end
@@ -906,52 +1010,106 @@ function F.WalkToPadZone(pad, timeoutSec)
         return true, nil
     end
 
-    local halfX = math.max(0.5, zone.Size.X * 0.35)
-    local halfZ = math.max(0.5, zone.Size.Z * 0.35)
-    local offX = Config.HumanizeTiming and randFloat(-halfX, halfX) or 0
-    local offZ = Config.HumanizeTiming and randFloat(-halfZ, halfZ) or 0
-    local targetPos = (zone.CFrame * CFrame.new(offX, 0, offZ)).Position
-
-    local deadline = os.clock() + (timeoutSec or 18.0)
-    local lastPos = hrp.Position
-    local lastMoveAt = os.clock()
-    local nextReissueAt = 0
-
-    while Controller.Running and os.clock() < deadline do
-        char = State.CurrentCharacter or LocalPlayer.Character
-        hrp = char and char:FindFirstChild("HumanoidRootPart")
-        hum = char and char:FindFirstChildOfClass("Humanoid")
-        if not (hrp and hum and hum.Health > 0) then
-            return false, "Character lost"
-        end
+    local function checkAbort(curHrp)
         if pad:GetAttribute("Teleporting") == true or LocalPlayer:GetAttribute("Teleporting") == true then
-            return false, "Teleporting started"
+            return true, "Teleporting started"
         end
         if Config.SoloOnly and not F.IsPadEmpty(pad) and not isUserInListAttr(pad, "Members", LocalPlayer.UserId) then
-            pcall(hum.MoveTo, hum, hrp.Position)
-            return false, "Pad claimed by someone else"
+            return true, "Pad claimed by someone else"
         end
-        if F.IsInsidePadZone(pad, hrp.Position) then
+        if F.IsInsidePadZone(pad, curHrp.Position) then
+            return true, "inside"
+        end
+        return false, nil
+    end
+
+    local approachPos, doorPos, outVec = getPadApproachData(pad, zone)
+    local rel = hrp.Position - doorPos
+    local forwardDot = rel.X * outVec.X + rel.Z * outVec.Z
+    local perpDist = math.abs(rel.X * (-outVec.Z) + rel.Z * outVec.X)
+
+    -- Step 1: Line up in front of the elevator doorway so we never hug the side wall
+    if not (forwardDot > 1.0 and perpDist < 2.2) then
+        local usedPath = false
+        local okPath, path = pcall(function()
+            local p = S.PathfindingService:CreatePath({
+                AgentRadius = 2.2,
+                AgentHeight = 5,
+                AgentCanJump = true,
+            })
+            p:ComputeAsync(hrp.Position, approachPos)
+            return p
+        end)
+        if okPath and path and path.Status == Enum.PathStatus.Success then
+            local wps = path:GetWaypoints()
+            if #wps > 1 then
+                usedPath = true
+                for i = 2, #wps do
+                    if not Controller.Running then break end
+                    hrp, hum = getChar()
+                    if not (hrp and hum) then return false, "Character lost" end
+                    if wps[i].Action == Enum.PathWaypointAction.Jump then
+                        hum.Jump = true
+                    end
+                    local okSeg, tag = walkSegment(hum, function()
+                        local h = getChar()
+                        return h
+                    end, wps[i].Position, pad, checkAbort, 4.5)
+                    if tag == "inside" then
+                        pcall(hum.MoveTo, hum, hrp.Position)
+                        return true, nil
+                    elseif tag == "Teleporting started" or tag == "Pad claimed by someone else" then
+                        pcall(hum.MoveTo, hum, hrp.Position)
+                        return false, tag
+                    elseif not okSeg then
+                        break
+                    end
+                end
+            end
+        end
+
+        if not usedPath then
+            hrp, hum = getChar()
+            if not (hrp and hum) then return false, "Character lost" end
+            local _, tag = walkSegment(hum, function()
+                local h = getChar()
+                return h
+            end, approachPos, pad, checkAbort, (timeoutSec or 18.0) * 0.6)
+            if tag == "inside" then
+                pcall(hum.MoveTo, hum, hrp.Position)
+                return true, nil
+            elseif tag == "Teleporting started" or tag == "Pad claimed by someone else" then
+                pcall(hum.MoveTo, hum, hrp.Position)
+                return false, tag
+            end
+        end
+    end
+
+    -- Step 2: Walk straight through the doorway center into Zone
+    local jx = Config.HumanizeTiming and randFloat(-0.65, 0.65) or 0
+    local jz = Config.HumanizeTiming and randFloat(-0.65, 0.65) or 0
+    local insideTarget = (zone.CFrame * CFrame.new(jx, 0, jz)).Position
+
+    for _, wp in ipairs({ doorPos, insideTarget }) do
+        hrp, hum = getChar()
+        if not (hrp and hum) then return false, "Character lost" end
+        local _, tag = walkSegment(hum, function()
+            local h = getChar()
+            return h
+        end, wp, pad, checkAbort, (timeoutSec or 18.0) * 0.5)
+        if tag == "inside" then
             pcall(hum.MoveTo, hum, hrp.Position)
             return true, nil
+        elseif tag == "Teleporting started" or tag == "Pad claimed by someone else" then
+            pcall(hum.MoveTo, hum, hrp.Position)
+            return false, tag
         end
+    end
 
-        local now = os.clock()
-        if now >= nextReissueAt then
-            pcall(hum.MoveTo, hum, targetPos)
-            nextReissueAt = now + randFloat(0.28, 0.45)
-        end
-
-        if (hrp.Position - lastPos).Magnitude > 0.45 then
-            lastPos = hrp.Position
-            lastMoveAt = now
-        elseif now - lastMoveAt >= 0.50 then
-            hum.Jump = true
-            lastMoveAt = now
-            pcall(hum.MoveTo, hum, targetPos)
-        end
-
-        task.wait(0.10)
+    hrp, hum = getChar()
+    if hrp and F.IsInsidePadZone(pad, hrp.Position) then
+        if hum then pcall(hum.MoveTo, hum, hrp.Position) end
+        return true, nil
     end
 
     return false, "Walk timeout"
