@@ -102,6 +102,7 @@ local DefaultConfig = {
     SelectedModifiers = {},
     MaxPlayers = 1,
     FriendsOnly = false,
+    UsePlayTeleport = true,
     HumanizeTiming = true,
     AntiAFK = true,
     HumanIdleNudge = true,
@@ -835,6 +836,52 @@ function F.IsInsidePadZone(pad, pos)
     return math.abs(localPos.X) <= half.X and math.abs(localPos.Y) <= (half.Y + 2.5) and math.abs(localPos.Z) <= half.Z
 end
 
+local function getAfkPortalInfo()
+    local portal = workspace:FindFirstChild("AFKPortal")
+    if not portal then return nil, 0 end
+    if portal:IsA("BasePart") then
+        return portal.Position, math.max(portal.Size.X, portal.Size.Z) * 0.5 + 10
+    elseif portal:IsA("Model") then
+        local ok, cf, sz = pcall(portal.GetBoundingBox, portal)
+        if ok then
+            return cf.Position, math.max(sz.X, sz.Z) * 0.5 + 10
+        end
+        local okP, pv = pcall(portal.GetPivot, portal)
+        if okP then
+            return pv.Position, 16
+        end
+    end
+    return nil, 0
+end
+
+local function isNearAfkPortal(pos, extraMargin)
+    local afkPos, afkRad = getAfkPortalInfo()
+    if not afkPos then return false, nil, 0 end
+    local r = afkRad + (extraMargin or 0)
+    local dx = pos.X - afkPos.X
+    local dz = pos.Z - afkPos.Z
+    return (dx * dx + dz * dz) <= (r * r), afkPos, r
+end
+
+local function hasOtherPlayerNearPad(pad)
+    local zone = pad and pad:FindFirstChild("Zone")
+    if not (zone and zone:IsA("BasePart")) then return false end
+    local expand = zone.Size * 0.5 + Vector3.new(3.5, 4, 3.5)
+    for _, plr in ipairs(S.Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            local ch = plr.Character
+            local oHrp = ch and ch:FindFirstChild("HumanoidRootPart")
+            if oHrp then
+                local lp = zone.CFrame:PointToObjectSpace(oHrp.Position)
+                if math.abs(lp.X) <= expand.X and math.abs(lp.Y) <= expand.Y and math.abs(lp.Z) <= expand.Z then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
 function F.SelectTargetPad()
     local existing = F.FindCurrentPad()
     if existing then
@@ -857,7 +904,7 @@ function F.SelectTargetPad()
             if not teleporting and not kicked then
                 local members = parsePadMembers(child)
                 local maxP = child:GetAttribute("MaxPlayers") or State.LobbyConstants.MAX_PARTY
-                if #members == 0 and doorsOpen then
+                if #members == 0 and doorsOpen and not hasOtherPlayerNearPad(child) then
                     table.insert(emptyPads, child)
                 elseif not Config.SoloOnly and doorsOpen and #members < maxP and child:GetAttribute("Phase") == "Ready" then
                     local friendsOnly = child:GetAttribute("FriendsOnly") == true
@@ -965,6 +1012,19 @@ local function getPadApproachData(pad, zone)
     return approachPos, anchorDoor, outVec
 end
 
+local function hasWallAhead(char, hrp, dirVec, checkDist)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { char }
+    params.IgnoreWater = true
+    local origin = hrp.Position + Vector3.new(0, 0.5, 0)
+    local hit = workspace:Raycast(origin, dirVec * (checkDist or 3.2), params)
+    if hit and hit.Instance and hit.Instance.CanCollide then
+        return true, hit.Normal
+    end
+    return false, nil
+end
+
 local function walkSegment(hum, getHrp, targetPos, pad, isAbortFn, timeoutSec)
     local deadline = os.clock() + (timeoutSec or 10)
     local hrp = getHrp()
@@ -982,13 +1042,34 @@ local function walkSegment(hum, getHrp, targetPos, pad, isAbortFn, timeoutSec)
         if abort then
             return true, why
         end
-        local flatDist = Vector3.new(hrp.Position.X - targetPos.X, 0, hrp.Position.Z - targetPos.Z).Magnitude
+
+        -- Avoid accidentally touching AFKPortal
+        local nearAfk, afkPos = isNearAfkPortal(hrp.Position, 2.0)
+        if nearAfk and afkPos then
+            local away = Vector3.new(hrp.Position.X - afkPos.X, 0, hrp.Position.Z - afkPos.Z)
+            local dir = away.Magnitude > 0.2 and away.Unit or Vector3.new(0, 0, 1)
+            pcall(hum.MoveTo, hum, hrp.Position + dir * 8)
+            return false, "afk_avoid"
+        end
+
+        local flatVec = Vector3.new(targetPos.X - hrp.Position.X, 0, targetPos.Z - hrp.Position.Z)
+        local flatDist = flatVec.Magnitude
         if flatDist <= 2.2 then
             return true, "reached"
         end
 
         local now = os.clock()
         if now >= nextReissueAt then
+            -- Forward wall check before/during MoveTo
+            if flatDist > 2.5 then
+                local hitWall, wallNorm = hasWallAhead(hrp.Parent, hrp, flatVec.Unit, 3.0)
+                if hitWall and wallNorm then
+                    local slide = Vector3.new(-wallNorm.Z, 0, wallNorm.X)
+                    if slide:Dot(flatVec) < 0 then slide = -slide end
+                    pcall(hum.MoveTo, hum, hrp.Position + slide * 4.0)
+                    return false, "wall_hit"
+                end
+            end
             pcall(hum.MoveTo, hum, targetPos)
             nextReissueAt = now + randFloat(0.25, 0.40)
         end
@@ -996,10 +1077,10 @@ local function walkSegment(hum, getHrp, targetPos, pad, isAbortFn, timeoutSec)
         if (hrp.Position - lastPos).Magnitude > 0.45 then
             lastPos = hrp.Position
             lastMoveAt = now
-        elseif now - lastMoveAt >= 0.60 then
+        elseif now - lastMoveAt >= 0.55 then
             hum.Jump = true
             lastMoveAt = now
-            pcall(hum.MoveTo, hum, targetPos)
+            return false, "wall_hit"
         end
         task.wait(0.08)
     end
@@ -1032,7 +1113,7 @@ function F.WalkToPadZone(pad, timeoutSec)
         if pad:GetAttribute("Teleporting") == true or LocalPlayer:GetAttribute("Teleporting") == true then
             return true, "Teleporting started"
         end
-        if Config.SoloOnly and not F.IsPadEmpty(pad) and not isUserInListAttr(pad, "Members", LocalPlayer.UserId) then
+        if Config.SoloOnly and ((not F.IsPadEmpty(pad) and not isUserInListAttr(pad, "Members", LocalPlayer.UserId)) or hasOtherPlayerNearPad(pad)) then
             return true, "Pad claimed by someone else"
         end
         if F.IsInsidePadZone(pad, curHrp.Position) then
@@ -1046,59 +1127,87 @@ function F.WalkToPadZone(pad, timeoutSec)
     local forwardDot = rel.X * outVec.X + rel.Z * outVec.Z
     local perpDist = math.abs(rel.X * (-outVec.Z) + rel.Z * outVec.X)
 
-    -- Step 1: Line up in front of the elevator doorway so we never hug the side wall
+    -- Step 1: Line up in front of the elevator doorway with pathfinding + wall collision retries
     if not (forwardDot > 1.0 and perpDist < 2.2) then
-        local usedPath = false
-        local okPath, path = pcall(function()
-            local p = S.PathfindingService:CreatePath({
-                AgentRadius = 2.2,
-                AgentHeight = 5,
-                AgentCanJump = true,
-            })
-            p:ComputeAsync(hrp.Position, approachPos)
-            return p
-        end)
-        if okPath and path and path.Status == Enum.PathStatus.Success then
-            local wps = path:GetWaypoints()
-            if #wps > 1 then
-                usedPath = true
-                for i = 2, #wps do
-                    if not Controller.Running then break end
-                    hrp, hum = getChar()
-                    if not (hrp and hum) then return false, "Character lost" end
-                    if wps[i].Action == Enum.PathWaypointAction.Jump then
-                        hum.Jump = true
-                    end
-                    local okSeg, tag = walkSegment(hum, function()
-                        local h = getChar()
-                        return h
-                    end, wps[i].Position, pad, checkAbort, 4.5)
-                    if tag == "inside" then
-                        pcall(hum.MoveTo, hum, hrp.Position)
-                        return true, nil
-                    elseif tag == "Teleporting started" or tag == "Pad claimed by someone else" then
-                        pcall(hum.MoveTo, hum, hrp.Position)
-                        return false, tag
-                    elseif not okSeg then
-                        break
+        local reachedApproach = false
+        for pathTry = 1, 3 do
+            if not Controller.Running then break end
+            hrp, hum = getChar()
+            if not (hrp and hum) then return false, "Character lost" end
+            local okAbortNow, whyAbortNow = checkAbort(hrp)
+            if okAbortNow then
+                if whyAbortNow == "inside" then
+                    pcall(hum.MoveTo, hum, hrp.Position)
+                    return true, nil
+                end
+                pcall(hum.MoveTo, hum, hrp.Position)
+                return false, whyAbortNow
+            end
+
+            local okPath, path = pcall(function()
+                local p = S.PathfindingService:CreatePath({
+                    AgentRadius = 2.0,
+                    AgentHeight = 5,
+                    AgentCanJump = true,
+                    WaypointSpacing = 3.5,
+                })
+                p:ComputeAsync(hrp.Position, approachPos)
+                return p
+            end)
+
+            local stepTargetList = { approachPos }
+            if okPath and path and path.Status == Enum.PathStatus.Success then
+                local wps = path:GetWaypoints()
+                if #wps > 1 then
+                    stepTargetList = {}
+                    for i = 2, #wps do
+                        table.insert(stepTargetList, { pos = wps[i].Position, jump = (wps[i].Action == Enum.PathWaypointAction.Jump) })
                     end
                 end
             end
-        end
 
-        if not usedPath then
+            local segFailed = false
+            for _, wpInfo in ipairs(stepTargetList) do
+                if not Controller.Running then break end
+                hrp, hum = getChar()
+                if not (hrp and hum) then return false, "Character lost" end
+                local wpPos = type(wpInfo) == "table" and wpInfo.pos or wpInfo
+                if type(wpInfo) == "table" and wpInfo.jump then
+                    hum.Jump = true
+                end
+                if isNearAfkPortal(wpPos, 2.0) then
+                    continue
+                end
+                local okSeg, tag = walkSegment(hum, function()
+                    local h = getChar()
+                    return h
+                end, wpPos, pad, checkAbort, 4.5)
+                if tag == "inside" then
+                    pcall(hum.MoveTo, hum, hrp.Position)
+                    return true, nil
+                elseif tag == "Teleporting started" or tag == "Pad claimed by someone else" then
+                    pcall(hum.MoveTo, hum, hrp.Position)
+                    return false, tag
+                elseif not okSeg then
+                    segFailed = true
+                    break
+                end
+            end
+
+            if not segFailed then
+                reachedApproach = true
+                break
+            end
+            task.wait(0.10)
+        end
+        if not reachedApproach then
             hrp, hum = getChar()
-            if not (hrp and hum) then return false, "Character lost" end
-            local _, tag = walkSegment(hum, function()
-                local h = getChar()
-                return h
-            end, approachPos, pad, checkAbort, (timeoutSec or 18.0) * 0.6)
-            if tag == "inside" then
-                pcall(hum.MoveTo, hum, hrp.Position)
-                return true, nil
-            elseif tag == "Teleporting started" or tag == "Pad claimed by someone else" then
-                pcall(hum.MoveTo, hum, hrp.Position)
-                return false, tag
+            if hrp and hum then
+                local curRel = hrp.Position - doorPos
+                local curForward = curRel.X * outVec.X + curRel.Z * outVec.Z
+                if curForward <= 0.5 then
+                    return false, "Blocked before elevator entrance"
+                end
             end
         end
     end
@@ -1373,9 +1482,9 @@ function F.JoinAndConfigure(autoStart)
 
     State.BusyJoining = true
     local okAll, success, msg = pcall(function()
-        -- Use the game's built-in PLAY button teleport when outside the elevator hall
+        -- Use the game's built-in PLAY button remote when outside the elevator hall (optional via UsePlayTeleport)
         local existingPad = F.FindCurrentPad()
-        if not existingPad then
+        if not existingPad and Config.UsePlayTeleport then
             local lobby = workspace:FindFirstChild("Lobby")
             local tpPoints = lobby and lobby:FindFirstChild("TeleportPoints")
             local playPt = tpPoints and tpPoints:FindFirstChild("Play")
@@ -1385,7 +1494,7 @@ function F.JoinAndConfigure(autoStart)
                 local remotes = S.ReplicatedStorage:FindFirstChild("Remotes")
                 local tpRemote = remotes and remotes:FindFirstChild("Teleport")
                 if tpRemote and tpRemote:IsA("RemoteEvent") then
-                    F.SetStatus("Using PLAY teleport to elevator hall...")
+                    F.SetStatus("Using PLAY remote to elevator hall...")
                     local prevPos = hrp.Position
                     pcall(tpRemote.FireServer, tpRemote, "Play")
                     local tpDeadline = os.clock() + 1.8
@@ -1404,7 +1513,7 @@ function F.JoinAndConfigure(autoStart)
 
         local pad, alreadyIn = F.SelectTargetPad()
         if not pad then
-            return false, Config.SoloOnly and "No empty elevator pad found" or "No joinable elevator pad found"
+            return false, Config.SoloOnly and "All elevators full — waiting..." or "No joinable elevator pad found"
         end
 
         State.ActivePad = pad
@@ -1454,12 +1563,19 @@ local function performHumanIdleNudge()
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         if hrp and hrp.Parent and hum and hum.Parent and hrp.AssemblyLinearVelocity.Magnitude < 1.0 then
+            if isNearAfkPortal(hrp.Position, 8.0) then
+                return
+            end
             State.IdleNudgeBusy = true
             F.SpawnLoop(function()
                 local orig = hrp.Position
                 local ang = randFloat(0, math.pi * 2)
                 local dist = randFloat(1.2, 1.8)
                 local stepPos = Vector3.new(orig.X + math.cos(ang) * dist, orig.Y, orig.Z + math.sin(ang) * dist)
+                if isNearAfkPortal(stepPos, 6.0) then
+                    State.IdleNudgeBusy = false
+                    return
+                end
                 if not State.BusyJoining and LocalPlayer:GetAttribute("PadIndex") == nil and Controller.Running then
                     pcall(hum.MoveTo, hum, stepPos)
                     task.wait(randFloat(0.22, 0.38))
@@ -1507,7 +1623,9 @@ function F.StartMainLoops()
                     F.RefreshMatchConfig(false)
                 end
 
-                if F.IsLobbyPlace() and Config.AutoJoin and not State.BusyJoining then
+                if game.PlaceId == PLACE_IDS.AFK then
+                    F.SetStatus("AFK World detected — standing by")
+                elseif F.IsLobbyPlace() and Config.AutoJoin and not State.BusyJoining then
                     if LocalPlayer:GetAttribute("Teleporting") == true then
                         F.SetStatus("Teleporting...")
                     elseif LocalPlayer:GetAttribute("TutorialStage") ~= nil then
@@ -1886,8 +2004,9 @@ local function buildLobbyTab(tabLobby)
         end
     end)
     UIHelpers.addToggle(cardJoin, 5, "Friends Only", "FriendsOnly")
-    UIHelpers.addToggle(cardJoin, 6, "Auto-Start Match", "AutoStart")
-    UIHelpers.addButtonRow(cardJoin, 7, {
+    UIHelpers.addToggle(cardJoin, 6, "Use PLAY Remote (Hall TP)", "UsePlayTeleport")
+    UIHelpers.addToggle(cardJoin, 7, "Auto-Start Match", "AutoStart")
+    UIHelpers.addButtonRow(cardJoin, 8, {
         { Text = "Join & Start Now", Color = Theme.Green, TextColor = Theme.Bg, Callback = function()
             F.SpawnLoop(function()
                 local ok, err = F.JoinAndConfigure(true)
