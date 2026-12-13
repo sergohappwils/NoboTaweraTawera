@@ -923,6 +923,11 @@ local function getPadApproachData(pad, zone)
         end
     end
 
+    local lobby = workspace:FindFirstChild("Lobby")
+    local tpPoints = lobby and lobby:FindFirstChild("TeleportPoints")
+    local playPt = tpPoints and tpPoints:FindFirstChild("Play")
+    local playPos = (playPt and playPt:IsA("BasePart")) and playPt.Position or nil
+
     local outVec = nil
     if doorPos then
         local flat = Vector3.new(doorPos.X - zonePos.X, 0, doorPos.Z - zonePos.Z)
@@ -937,9 +942,22 @@ local function getPadApproachData(pad, zone)
             outVec = flat.Unit
         end
     end
+    if not outVec and playPos then
+        local flat = Vector3.new(playPos.X - zonePos.X, 0, playPos.Z - zonePos.Z)
+        if flat.Magnitude > 0.5 then
+            outVec = flat.Unit
+        end
+    end
     if not outVec then
         local lookFlat = Vector3.new(zone.CFrame.LookVector.X, 0, zone.CFrame.LookVector.Z)
         outVec = lookFlat.Magnitude > 0.2 and lookFlat.Unit or Vector3.new(0, 0, 1)
+    end
+    -- Ensure outVec points toward the lobby hall (Play point), never into the back wall
+    if playPos then
+        local toPlay = Vector3.new(playPos.X - zonePos.X, 0, playPos.Z - zonePos.Z)
+        if toPlay.Magnitude > 1 and outVec:Dot(toPlay) < 0 then
+            outVec = -outVec
+        end
     end
 
     local anchorDoor = doorPos or (zonePos + outVec * 5)
@@ -1355,6 +1373,35 @@ function F.JoinAndConfigure(autoStart)
 
     State.BusyJoining = true
     local okAll, success, msg = pcall(function()
+        -- Use the game's built-in PLAY button teleport when outside the elevator hall
+        local existingPad = F.FindCurrentPad()
+        if not existingPad then
+            local lobby = workspace:FindFirstChild("Lobby")
+            local tpPoints = lobby and lobby:FindFirstChild("TeleportPoints")
+            local playPt = tpPoints and tpPoints:FindFirstChild("Play")
+            local char = State.CurrentCharacter or LocalPlayer.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            if playPt and playPt:IsA("BasePart") and hrp and (hrp.Position - playPt.Position).Magnitude > 22 then
+                local remotes = S.ReplicatedStorage:FindFirstChild("Remotes")
+                local tpRemote = remotes and remotes:FindFirstChild("Teleport")
+                if tpRemote and tpRemote:IsA("RemoteEvent") then
+                    F.SetStatus("Using PLAY teleport to elevator hall...")
+                    local prevPos = hrp.Position
+                    pcall(tpRemote.FireServer, tpRemote, "Play")
+                    local tpDeadline = os.clock() + 1.8
+                    while Controller.Running and os.clock() < tpDeadline do
+                        local c = State.CurrentCharacter or LocalPlayer.Character
+                        local h = c and c:FindFirstChild("HumanoidRootPart")
+                        if h and ((h.Position - playPt.Position).Magnitude <= 14 or (h.Position - prevPos).Magnitude > 12) then
+                            break
+                        end
+                        task.wait(0.08)
+                    end
+                    task.wait(hDelay(0.25, 0.45, 0.15))
+                end
+            end
+        end
+
         local pad, alreadyIn = F.SelectTargetPad()
         if not pad then
             return false, Config.SoloOnly and "No empty elevator pad found" or "No joinable elevator pad found"
