@@ -1,0 +1,376 @@
+-- ============================================================================
+-- NTD 2 // GITHUB LOADER & TELEPORT ORCHESTRATOR
+-- ============================================================================
+
+local REPO_BASE = "https://raw.githubusercontent.com/<YOUR_USER>/<YOUR_REPO>/refs/heads/main"
+local LOADER_URL = REPO_BASE .. "/NoobTD1_Loader.txt"
+local LOBBY_URL = REPO_BASE .. "/NoobTD1_Lobby.txt"
+local MATCH_URL = REPO_BASE .. "/NoobTD1.txt"
+
+local LOBBY_PLACE_ID = 107692872394679
+local MATCH_PLACE_ID = 119605886470505
+local AFK_PLACE_ID = 93181325090236
+
+local ROOT_FOLDER = "NTD2_Hub"
+local CACHE_FOLDER = ROOT_FOLDER .. "/cache"
+local DELAY_PATH = ROOT_FOLDER .. "/startup_delay.txt"
+local SETTINGS_PATH = ROOT_FOLDER .. "/loader_settings.json"
+local LOADER_CACHE = CACHE_FOLDER .. "/loader_cache.luau"
+local LOBBY_CACHE = CACHE_FOLDER .. "/lobby_cache.luau"
+local MATCH_CACHE = CACHE_FOLDER .. "/match_cache.luau"
+
+local LOCAL_LOADER_PATH = ROOT_FOLDER .. "/NoobTD1_Loader.txt"
+local LOCAL_LOBBY_PATH = ROOT_FOLDER .. "/NoobTD1_Lobby.txt"
+local LOCAL_MATCH_PATH = ROOT_FOLDER .. "/NoobTD1.txt"
+
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
+local ENV = (type(getgenv) == "function" and getgenv()) or _G
+
+local mySeq = (ENV.__NTD2_LOADER_SEQ or 0) + 1
+ENV.__NTD2_LOADER_SEQ = mySeq
+
+if ENV.__NTD2_FROM_TP == true then
+    ENV.__NTD2_FROM_TP = false
+    if ENV.__NTD2_LOADER_GAME == game
+        and ENV.__NTD2_LOADER_PLACE == game.PlaceId
+        and ENV.__NTD2_LOADER_JOB == game.JobId
+    then
+        return
+    end
+end
+
+local function ensureFolders()
+    pcall(function()
+        if makefolder and isfolder then
+            if not isfolder(ROOT_FOLDER) then makefolder(ROOT_FOLDER) end
+            if not isfolder(CACHE_FOLDER) then makefolder(CACHE_FOLDER) end
+        end
+    end)
+end
+
+local function safeRead(path)
+    if not (isfile and readfile) then return nil end
+    local okI, exists = pcall(isfile, path)
+    if not (okI and exists) then return nil end
+    local okR, data = pcall(readfile, path)
+    if okR and type(data) == "string" then
+        return data
+    end
+    return nil
+end
+
+local function atomicWrite(path, content)
+    if not (writefile and type(content) == "string" and #content > 0) then
+        return false
+    end
+    ensureFolders()
+    local tmpPath = path .. ".tmp"
+    local okW = pcall(writefile, tmpPath, content)
+    if not okW then return false end
+
+    if isfile and readfile then
+        local okI, exists = pcall(isfile, tmpPath)
+        if not (okI and exists) then return false end
+        local okR, verify = pcall(readfile, tmpPath)
+        if not (okR and verify == content) then
+            if delfile then pcall(delfile, tmpPath) end
+            return false
+        end
+    end
+
+    local okFinal = pcall(writefile, path, content)
+    if delfile then pcall(delfile, tmpPath) end
+    return okFinal
+end
+
+local function readStartupDelay()
+    ensureFolders()
+    local raw = safeRead(DELAY_PATH)
+    if raw == nil then
+        atomicWrite(DELAY_PATH, "3")
+        return 3
+    end
+    local num = tonumber((raw:match("^%s*(.-)%s*$")))
+    if not num then
+        return 3
+    end
+    return math.clamp(num, 0, 30)
+end
+
+local function loadSettings()
+    ensureFolders()
+    local settings = { autoExecute = true }
+    local raw = safeRead(SETTINGS_PATH)
+    if raw and raw ~= "" then
+        local ok, dec = pcall(HttpService.JSONDecode, HttpService, raw)
+        if ok and type(dec) == "table" and type(dec.autoExecute) == "boolean" then
+            settings.autoExecute = dec.autoExecute
+            return settings
+        end
+    end
+    pcall(function()
+        atomicWrite(SETTINGS_PATH, HttpService:JSONEncode(settings))
+    end)
+    return settings
+end
+
+local function isPlaceholderRepo(url)
+    return type(url) ~= "string"
+        or url == ""
+        or url:find("<YOUR_USER>", 1, true) ~= nil
+        or url:find("<YOUR_REPO>", 1, true) ~= nil
+end
+
+local function httpGetText(url)
+    if isPlaceholderRepo(url) then
+        return nil, "placeholder_url"
+    end
+
+    local okG, resG = pcall(function()
+        return game:HttpGet(url)
+    end)
+    if okG and type(resG) == "string" and #resG > 0 then
+        return resG, "HttpGet"
+    end
+
+    local reqFn = (type(request) == "function" and request)
+        or (type(http_request) == "function" and http_request)
+        or (syn and type(syn.request) == "function" and syn.request)
+        or (http and type(http.request) == "function" and http.request)
+    if reqFn then
+        local okR, resp = pcall(reqFn, { Url = url, Method = "GET" })
+        if okR and type(resp) == "table" and (resp.StatusCode == nil or (resp.StatusCode >= 200 and resp.StatusCode < 300)) then
+            if type(resp.Body) == "string" and #resp.Body > 0 then
+                return resp.Body, "request"
+            end
+        end
+    end
+
+    return nil, "fetch_failed"
+end
+
+local function verifySyntax(src)
+    if type(src) ~= "string" or #src < 16 or type(loadstring) ~= "function" then
+        return nil, "invalid_source"
+    end
+    local fn, err = loadstring(src)
+    if type(fn) ~= "function" then
+        return nil, tostring(err or "syntax_error")
+    end
+    return fn, nil
+end
+
+local function fetchAndCacheScript(url, localPath, cachePath, label)
+    local remoteSrc = httpGetText(url)
+    if remoteSrc then
+        local fn, synErr = verifySyntax(remoteSrc)
+        if fn then
+            atomicWrite(cachePath, remoteSrc)
+            return fn, "remote"
+        else
+            warn(string.format("[NTD2 Loader] Remote %s syntax error: %s", label, tostring(synErr)))
+        end
+    end
+
+    local localSrc = safeRead(localPath)
+    if localSrc then
+        local fn, synErr = verifySyntax(localSrc)
+        if fn then
+            atomicWrite(cachePath, localSrc)
+            return fn, "local"
+        else
+            warn(string.format("[NTD2 Loader] Local %s syntax error: %s", label, tostring(synErr)))
+        end
+    end
+
+    local cacheSrc = safeRead(cachePath)
+    if cacheSrc then
+        local fn, synErr = verifySyntax(cacheSrc)
+        if fn then
+            return fn, "cache"
+        else
+            warn(string.format("[NTD2 Loader] Cached %s syntax error: %s", label, tostring(synErr)))
+        end
+    end
+
+    return nil, "unavailable"
+end
+
+local function cacheLoaderSelf()
+    local remoteSrc = httpGetText(LOADER_URL)
+    if remoteSrc and verifySyntax(remoteSrc) then
+        atomicWrite(LOADER_CACHE, remoteSrc)
+        return
+    end
+    local localSrc = safeRead(LOCAL_LOADER_PATH)
+    if localSrc and verifySyntax(localSrc) then
+        atomicWrite(LOADER_CACHE, localSrc)
+    end
+end
+
+local function getQueueOnTeleport()
+    return (type(queue_on_teleport) == "function" and queue_on_teleport)
+        or (type(queueonteleport) == "function" and queueonteleport)
+        or (syn and type(syn.queue_on_teleport) == "function" and syn.queue_on_teleport)
+        or (fluxus and type(fluxus.queue_on_teleport) == "function" and fluxus.queue_on_teleport)
+        or nil
+end
+
+local function buildTeleportPayload()
+    return string.format([[
+local env = (type(getgenv) == "function" and getgenv()) or _G
+local http = game:GetService("HttpService")
+local autoExec = true
+if isfile and readfile and isfile(%q) then
+    local okR, raw = pcall(readfile, %q)
+    if okR and type(raw) == "string" and raw ~= "" then
+        local okD, dec = pcall(http.JSONDecode, http, raw)
+        if okD and type(dec) == "table" and dec.autoExecute == false then
+            autoExec = false
+        end
+    end
+end
+if not autoExec then return end
+env.__NTD2_FROM_TP = true
+env.__NTD2_TP_ARMED = false
+local url = %q
+local src = nil
+if not url:find("<YOUR_USER>", 1, true) and not url:find("<YOUR_REPO>", 1, true) then
+    local okG, body = pcall(function() return game:HttpGet(url) end)
+    if okG and type(body) == "string" and #body > 16 then
+        src = body
+    end
+end
+if not src and isfile and readfile then
+    for _, p in ipairs({ %q, %q }) do
+        local okI, ex = pcall(isfile, p)
+        if okI and ex then
+            local okF, txt = pcall(readfile, p)
+            if okF and type(txt) == "string" and #txt > 16 then
+                src = txt
+                break
+            end
+        end
+    end
+end
+if src and type(loadstring) == "function" then
+    local fn = loadstring(src)
+    if type(fn) == "function" then
+        task.spawn(fn)
+    end
+end
+]], SETTINGS_PATH, SETTINGS_PATH, LOADER_URL, LOCAL_LOADER_PATH, LOADER_CACHE)
+end
+
+local function armTeleportQueue(settings)
+    if not settings.autoExecute or ENV.__NTD2_TP_ARMED then
+        return
+    end
+    local qot = getQueueOnTeleport()
+    if not qot then return end
+    local okQ = pcall(qot, buildTeleportPayload())
+    if okQ then
+        ENV.__NTD2_TP_ARMED = true
+    end
+end
+
+local function unloadHub(globalKey)
+    local inst = ENV[globalKey]
+    if inst and type(inst.Unload) == "function" then
+        pcall(function()
+            inst:Unload()
+        end)
+    end
+end
+
+local function detectPlaceRole()
+    local pid = game.PlaceId
+    if pid == LOBBY_PLACE_ID then
+        return "LOBBY"
+    elseif pid == MATCH_PLACE_ID then
+        return "MATCH"
+    elseif pid == AFK_PLACE_ID then
+        return "AFK"
+    end
+
+    local deadline = os.clock() + 4.0
+    while os.clock() < deadline do
+        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        if workspace:FindFirstChild("Game")
+            or ReplicatedStorage:FindFirstChild("GameState")
+            or (pg and pg:FindFirstChild("HUD"))
+        then
+            return "MATCH"
+        end
+        if workspace:FindFirstChild("Lobby")
+            or (pg and (pg:FindFirstChild("LobbyHUD") or pg:FindFirstChild("PartyGui")))
+        then
+            return "LOBBY"
+        end
+        task.wait(0.20)
+    end
+    return "UNKNOWN"
+end
+
+-- ============================================================================
+-- BOOT SEQUENCE
+-- ============================================================================
+local startupDelay = readStartupDelay()
+local settings = loadSettings()
+cacheLoaderSelf()
+
+if startupDelay > 0 then
+    task.wait(startupDelay)
+end
+
+if ENV.__NTD2_LOADER_SEQ ~= mySeq then
+    return
+end
+
+ENV.__NTD2_LOADER_GAME = game
+ENV.__NTD2_LOADER_PLACE = game.PlaceId
+ENV.__NTD2_LOADER_JOB = game.JobId
+
+armTeleportQueue(settings)
+
+local role = detectPlaceRole()
+if role == "AFK" then
+    unloadHub("NTD2Hub")
+    unloadHub("NTD2LobbyHub")
+    print("[NTD2 Loader] AFK World detected (standby).")
+    return
+elseif role == "LOBBY" then
+    unloadHub("NTD2Hub")
+    local fn, srcKind = fetchAndCacheScript(LOBBY_URL, LOCAL_LOBBY_PATH, LOBBY_CACHE, "Lobby")
+    if fn then
+        print("[NTD2 Loader] Launching Lobby script from " .. tostring(srcKind))
+        local okRun, errRun = pcall(fn)
+        if not okRun then
+            warn("[NTD2 Loader] Lobby runtime error: " .. tostring(errRun))
+        end
+    else
+        warn("[NTD2 Loader] Failed to load Lobby script (" .. tostring(srcKind) .. ")")
+    end
+elseif role == "MATCH" then
+    unloadHub("NTD2LobbyHub")
+    local fn, srcKind = fetchAndCacheScript(MATCH_URL, LOCAL_MATCH_PATH, MATCH_CACHE, "Match")
+    if fn then
+        print("[NTD2 Loader] Launching Match script from " .. tostring(srcKind))
+        local okRun, errRun = pcall(fn)
+        if not okRun then
+            warn("[NTD2 Loader] Match runtime error: " .. tostring(errRun))
+        end
+    else
+        warn("[NTD2 Loader] Failed to load Match script (" .. tostring(srcKind) .. ")")
+    end
+else
+    warn("[NTD2 Loader] Unknown place ID (" .. tostring(game.PlaceId) .. "); standing by.")
+end
