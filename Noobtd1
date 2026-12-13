@@ -3178,7 +3178,7 @@ function F.ExecuteMacroStep(step)
 
     local consts = State.Modules.Constants
     local minPace = Config.HumanizeTiming
-        and randFloat(0.08, 0.18)
+        and randFloat(0.20, 0.38)
         or math.max((consts and consts.TOWER_ACTION_COOLDOWN) or 0.05, 0.05)
     local since = os.clock() - MacroState.LastActionClock
     if since < minPace then task.wait(minPace - since) end
@@ -3416,7 +3416,7 @@ function F.ExecuteMacroStep(step)
                 F.Log(string.format("Step %d/%d UPGRADED %s (#%s tid=%d) Lv%d -> Lv%d ($%d, %dms)",
                     stepIdx, totalSteps, t.Name, tostring(step.unitId), tid,
                     prevUpg, (afterT and afterT.Upgrade) or (prevUpg + 1), cost, math.round((os.clock() - t0) * 1000)))
-                task.wait(hDelay(0.05, 0.12, 0.03))
+                task.wait(hDelay(0.10, 0.22, 0.04))
             end
         end
         return false
