@@ -117,8 +117,6 @@ local DefaultConfig = {
     TimingMode = "Wave + Cash", -- "Wave + Cash" | "Exact Timing" | "Cash Rush" | "From Macro"
     ActionDelayRange = "0.45-0.6",
     RecordAbilities = true,
-    RecordMovement = false,
-    ReplayWalkSteps = false,
     SmartAssist = true,
 }
 
@@ -170,6 +168,8 @@ local State = {
     NextIdleNudgeAt = os.clock() + randFloat(25, 55),
     SkipVoteKey = nil,
     SpeedVoteKey = nil,
+    AutoSkipHoldPaused = false,
+    NextAutoSkipRestoreAt = 0,
     LastKickLogMsg = "",
     LastUIErrMsg = "",
     LastUIErrAt = 0,
@@ -222,7 +222,6 @@ local MacroState = {
     RecordUnits = {},
     TowerIdToUnitId = {},
     RecordedClearedObstacles = {},
-    LastRecordedMovePos = nil,
     StepFailCount = 0,
     LastActionClock = 0,
     LastRecordedTime = 0,
@@ -1233,24 +1232,21 @@ function F.InitModulesAsync()
             State.Modules.PotionConfig = safeReq(modulesDir:WaitForChild("PotionConfig", 10))
             State.Modules.GingerbreadConfig = safeReq(modulesDir:WaitForChild("GingerbreadConfig", 10))
             State.Modules.MatchConfig = safeReq(modulesDir:FindFirstChild("MatchConfig"))
-            State.Modules.Settings = safeReq(modulesDir:FindFirstChild("Settings"))
+            State.Modules.Settings = safeReq(modulesDir:WaitForChild("Settings", 5))
         end
 
-        -- Sync game's persisted AutoSkip setting ("SettingAutoSkip") with Hub UI
-        local savedGameSkip = LocalPlayer:GetAttribute("SettingAutoSkip")
-        if type(savedGameSkip) == "boolean" then
-            Config.AutoSkipWaves = savedGameSkip
-            if F.RefreshUIControls then F.RefreshUIControls() end
-        end
-        F.TrackConn(LocalPlayer:GetAttributeChangedSignal("SettingAutoSkip"):Connect(function()
-            local v = LocalPlayer:GetAttribute("SettingAutoSkip")
-            if type(v) == "boolean" then
-                if v == true or Config.NoSkipWaves == "" then
-                    Config.AutoSkipWaves = v
-                    if F.RefreshUIControls then F.RefreshUIControls() end
-                end
+        -- Sync game's persisted AutoSkip setting ("SettingAutoSkip") with Hub UI (never fights user clicks)
+        local function syncFromGameAutoSkip()
+            if State.AutoSkipHoldPaused then return end
+            local attr = LocalPlayer:GetAttribute("SettingAutoSkip")
+            if type(attr) == "boolean" and Config.AutoSkipWaves ~= attr then
+                Config.AutoSkipWaves = attr
+                F.SaveConfig()
+                if F.RefreshUIControls then F.RefreshUIControls() end
             end
-        end))
+        end
+        syncFromGameAutoSkip()
+        F.TrackConn(LocalPlayer:GetAttributeChangedSignal("SettingAutoSkip"):Connect(syncFromGameAutoSkip))
 
         local ps = LocalPlayer:FindFirstChild("PlayerScripts")
         local ctrlDir = ps and ps:FindFirstChild("Controllers")
@@ -1582,6 +1578,10 @@ function F.IsWaveSkipBlocked(wave, filterStr)
 end
 
 function F.GetGameAutoSkip()
+    local attr = LocalPlayer:GetAttribute("SettingAutoSkip")
+    if type(attr) == "boolean" then
+        return attr
+    end
     local mod = State.Modules.Settings
     if mod and type(mod.get) == "function" then
         local ok, v = pcall(mod.get, "AutoSkip")
@@ -1589,58 +1589,65 @@ function F.GetGameAutoSkip()
             return v
         end
     end
-    return LocalPlayer:GetAttribute("SettingAutoSkip") == true
+    return false
 end
 
 function F.SetGameAutoSkip(enabled)
     local val = (enabled == true)
-    local mod = State.Modules.Settings
-    if mod and type(mod.set) == "function" then
-        local ok = pcall(mod.set, "AutoSkip", val)
-        if ok then return true end
-    end
+    local fired = false
     local r = State.Remotes.SetSetting
     if r then
         local ok = pcall(r.FireServer, r, "AutoSkip", val)
-        return ok
+        if ok then fired = true end
     end
-    return false
+    local mod = State.Modules.Settings
+    if mod and type(mod.set) == "function" then
+        local ok = pcall(mod.set, "AutoSkip", val)
+        if ok then fired = true end
+    end
+    return fired
 end
 
 function F.StepSkipAndSpeed(now)
     local svs = State.SkipVoteState
     local skipRemote = State.Remotes.SkipVote
-    local curGameAutoSkip = F.GetGameAutoSkip()
-    if State.BindingsReady then
-        local wantWaveSkip = Config.AutoSkipWaves == true and Config.NoSkipWaves == ""
-        if Config.NoSkipWaves ~= "" and curGameAutoSkip == true then
+
+    -- Only temporarily pause the game's AutoSkip while an explicit Hold Skip wave is active
+    if State.BindingsReady and Config.NoSkipWaves ~= "" then
+        local curWave = F.GetWave()
+        local voteWave = (svs and svs:GetAttribute("Active") == true and svs:GetAttribute("Kind") == "Wave")
+            and (tonumber(svs:GetAttribute("Wave")) or curWave)
+            or curWave
+        local blockedNow = F.IsWaveSkipBlocked(curWave, Config.NoSkipWaves)
+            or F.IsWaveSkipBlocked(voteWave, Config.NoSkipWaves)
+        local curGameAutoSkip = F.GetGameAutoSkip()
+        if blockedNow and not State.AutoSkipHoldPaused and curGameAutoSkip then
+            State.AutoSkipHoldPaused = true
+            State.NextAutoSkipRestoreAt = now + 0.6
             F.SetGameAutoSkip(false)
-            curGameAutoSkip = false
-        elseif wantWaveSkip and curGameAutoSkip == false then
+        elseif not blockedNow and State.AutoSkipHoldPaused and now >= State.NextAutoSkipRestoreAt then
+            State.AutoSkipHoldPaused = false
+            if Config.AutoSkipWaves then
+                F.SetGameAutoSkip(true)
+            end
+        end
+    elseif State.AutoSkipHoldPaused and Config.NoSkipWaves == "" and now >= State.NextAutoSkipRestoreAt then
+        State.AutoSkipHoldPaused = false
+        if Config.AutoSkipWaves then
             F.SetGameAutoSkip(true)
-            curGameAutoSkip = true
-        elseif Config.AutoSkipWaves == false and curGameAutoSkip == true and Config.NoSkipWaves == "" then
-            F.SetGameAutoSkip(false)
-            curGameAutoSkip = false
         end
     end
 
     if svs and skipRemote and svs:GetAttribute("Active") == true and LocalPlayer:GetAttribute("SkipVote") == nil then
         local kind = svs:GetAttribute("Kind")
         local wave = tonumber(svs:GetAttribute("Wave")) or F.GetWave()
-        local shouldVote = false
         if kind == "Start" and Config.AutoReady then
-            shouldVote = true
-        elseif kind == "Wave" and Config.AutoSkipWaves and not F.IsWaveSkipBlocked(wave, Config.NoSkipWaves) and not curGameAutoSkip then
-            shouldVote = true
-        end
-        if shouldVote then
             local key = tostring(kind) .. ":" .. tostring(wave)
             if State.SkipVoteKey ~= key then
                 State.SkipVoteKey = key
-                State.Timers.NextSkipAt = now + hDelay(0.65, 1.35, 0.25)
+                State.Timers.NextSkipAt = now + hDelay(0.55, 1.15, 0.25)
             elseif now >= State.Timers.NextSkipAt and not State.EconomyBusy then
-                State.Timers.NextSkipAt = now + hDelay(0.65, 1.35, 0.25)
+                State.Timers.NextSkipAt = now + hDelay(0.55, 1.15, 0.25)
                 State.Timers.Skip = now
                 task.spawn(function()
                     F.InvokeEconomy(skipRemote, "Vote", true)
@@ -2884,60 +2891,6 @@ function F.StartRecording()
         }
     end
 
-    local startChar = State.CurrentCharacter or LocalPlayer.Character
-    local startHrp = startChar and startChar:FindFirstChild("HumanoidRootPart")
-    MacroState.LastRecordedMovePos = startHrp and startHrp.Position or nil
-
-    F.SpawnLoop(function()
-        local stillSince = 0
-        local movingActive = false
-        while Controller.Running and MacroState.IsRecording do
-            if Config.RecordMovement and not F.IsEndPhase() and F.GetPhase() ~= "Waiting" and not State.PresentBusy and not State.DropBusy then
-                local char = State.CurrentCharacter or LocalPlayer.Character
-                local hrp = char and char:FindFirstChild("HumanoidRootPart")
-                if hrp and hrp.Parent then
-                    local pos = hrp.Position
-                    local last = MacroState.LastRecordedMovePos
-                    if not last then
-                        MacroState.LastRecordedMovePos = pos
-                    else
-                        local distXZ = math.sqrt((pos.X - last.X)^2 + (pos.Z - last.Z)^2)
-                        local speedXZ = Vector3.new(hrp.AssemblyLinearVelocity.X, 0, hrp.AssemblyLinearVelocity.Z).Magnitude
-                        if distXZ >= 5.5 then
-                            movingActive = true
-                            if speedXZ < 1.2 then
-                                if stillSince == 0 then
-                                    stillSince = os.clock()
-                                elseif (os.clock() - stillSince) >= 0.25 then
-                                    MacroState.LastRecordedMovePos = pos
-                                    stillSince = 0
-                                    movingActive = false
-                                    F.PushRecordedStep({
-                                        action = "move",
-                                        pos = { math.round(pos.X * 100) / 100, math.round(pos.Y * 100) / 100, math.round(pos.Z * 100) / 100 },
-                                    })
-                                end
-                            else
-                                stillSince = 0
-                                if distXZ >= 14.0 then
-                                    MacroState.LastRecordedMovePos = pos
-                                    F.PushRecordedStep({
-                                        action = "move",
-                                        pos = { math.round(pos.X * 100) / 100, math.round(pos.Y * 100) / 100, math.round(pos.Z * 100) / 100 },
-                                    })
-                                end
-                            end
-                        elseif movingActive and speedXZ < 1.2 then
-                            movingActive = false
-                            stillSince = 0
-                        end
-                    end
-                end
-            end
-            task.wait(0.20)
-        end
-    end)
-
     State.StepsDirty = true
     F.UpdateMacroButtons()
     F.SetStatus("Recording...")
@@ -3264,32 +3217,6 @@ function F.ExecuteMacroStep(step)
     local totalSteps = #MacroState.Steps
 
     if step.action == "move" then
-        if not Config.ReplayWalkSteps then
-            return true
-        end
-        local pArr = step.pos or { 0, 0, 0 }
-        local targetPos = Vector3.new(tonumber(pArr[1]) or 0, tonumber(pArr[2]) or 0, tonumber(pArr[3]) or 0)
-        local collectWaitDeadline = os.clock() + 1.2
-        while Controller.Running and MacroState.IsPlaying and not F.IsEndPhase() and (State.PresentBusy or State.DropBusy) do
-            if os.clock() >= collectWaitDeadline then
-                return true
-            end
-            F.SetStatus("Move wait (collecting)")
-            task.wait(0.08)
-        end
-        if not Controller.Running or not MacroState.IsPlaying or F.IsEndPhase() then return false end
-        local char = State.CurrentCharacter or LocalPlayer.Character
-        local hrp = char and char:FindFirstChild("HumanoidRootPart")
-        local hum = char and char:FindFirstChildOfClass("Humanoid")
-        if not (char and hrp and hum) then return false end
-        if math.sqrt((hrp.Position.X - targetPos.X)^2 + (hrp.Position.Z - targetPos.Z)^2) <= 4.0 then
-            return true
-        end
-        F.SetStatus(string.format("Walking to (%.0f, %.0f)", targetPos.X, targetPos.Z))
-        F.Log(string.format("Step %d/%d MOVE -> (%.1f, %.1f, %.1f)", stepIdx, totalSteps, targetPos.X, targetPos.Y, targetPos.Z))
-        moveToTargetSmart(char, hrp, hum, targetPos, targetPos.Y - 1.5, "Walk (Legit)", function()
-            return not MacroState.IsPlaying or F.IsEndPhase() or State.PresentBusy or State.DropBusy
-        end, 2.5)
         return true
 
     elseif step.action == "clear_obstacle" then
@@ -4217,17 +4144,20 @@ local function buildMatchTab(tabMatch)
     local cardWave = UIHelpers.makeCard(tabMatch, 1, "Wave, Speed & End Match")
     UIHelpers.addToggle(cardWave, 1, "Auto Ready (Start Match)", "AutoReady")
     UIHelpers.addToggle(cardWave, 2, "Auto Skip Waves (Game Sync)", "AutoSkipWaves", function(val)
-        if val and Config.NoSkipWaves == "" then
-            F.SetGameAutoSkip(true)
-        else
+        State.AutoSkipHoldPaused = false
+        if val and Config.NoSkipWaves ~= "" and F.IsWaveSkipBlocked(F.GetWave(), Config.NoSkipWaves) then
+            State.AutoSkipHoldPaused = true
             F.SetGameAutoSkip(false)
+        else
+            F.SetGameAutoSkip(val)
         end
     end)
     UIHelpers.addTextInput(cardWave, 3, "Hold Skip Waves", "NoSkipWaves", "e.g. 15, 25-30, 28+", function(txt)
-        if txt == "" and Config.AutoSkipWaves then
-            F.SetGameAutoSkip(true)
-        elseif txt ~= "" then
-            F.SetGameAutoSkip(false)
+        if txt == "" and State.AutoSkipHoldPaused then
+            State.AutoSkipHoldPaused = false
+            if Config.AutoSkipWaves then
+                F.SetGameAutoSkip(true)
+            end
         end
     end)
     UIHelpers.addToggle(cardWave, 4, "Auto Propose Speed", "AutoSpeed", function()
@@ -4349,9 +4279,7 @@ local function buildMacroTab(tabMacro)
     end)
     UIHelpers.addToggle(cardSettings, 3, "Auto-Play On Match Start", "AutoPlayMacro")
     UIHelpers.addToggle(cardSettings, 4, "Record Abilities", "RecordAbilities")
-    UIHelpers.addToggle(cardSettings, 5, "Record Character Walk", "RecordMovement")
-    UIHelpers.addToggle(cardSettings, 6, "Replay Walk Steps", "ReplayWalkSteps")
-    UIHelpers.addToggle(cardSettings, 7, "Smart Assist (Tiles/Obstacles)", "SmartAssist")
+    UIHelpers.addToggle(cardSettings, 5, "Smart Assist (Tiles/Obstacles)", "SmartAssist")
 
     local cardSteps = UIHelpers.makeCard(tabMacro, 3, "Steps Queue")
     local stepHdr = Instance.new("TextLabel")
