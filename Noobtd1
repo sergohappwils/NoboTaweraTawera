@@ -115,9 +115,10 @@ local DefaultConfig = {
     SelectedMacro = "Default",
     AutoPlayMacro = false,
     TimingMode = "Wave + Cash", -- "Wave + Cash" | "Exact Timing" | "Cash Rush" | "From Macro"
-    CashRushDelay = 1.0,
+    ActionDelayRange = "0.45-0.6",
     RecordAbilities = true,
-    RecordMovement = true,
+    RecordMovement = false,
+    ReplayWalkSteps = false,
     SmartAssist = true,
 }
 
@@ -559,7 +560,9 @@ function F.LoadConfig()
 
     Config.FPSCap = math.clamp(math.floor(tonumber(Config.FPSCap) or 0), 0, 240)
     Config.MaxMatches = math.max(0, math.floor(tonumber(Config.MaxMatches) or 0))
-    Config.CashRushDelay = math.clamp(tonumber(Config.CashRushDelay) or 1.0, 0.0, 5.0)
+    if type(Config.ActionDelayRange) ~= "string" or Config.ActionDelayRange:match("%d") == nil then
+        Config.ActionDelayRange = "0.45-0.6"
+    end
     F.LoadLoaderSettings()
 end
 F.LoadConfig()
@@ -970,7 +973,7 @@ function F.BindWireListeners()
     local rNames = {
         "GetPlayerData", "DataReplicator", "PlaceTower", "TowerReplicator", "GetTowerSnapshot",
         "EntityReplicator", "GetEntitySnapshot", "TowerAction", "SpeedVote", "SkipVote",
-        "DefeatAction", "ClearObstacle", "CoinDrop", "CoinCollect",
+        "SetSetting", "DefeatAction", "ClearObstacle", "CoinDrop", "CoinCollect",
         "GingerbreadDrop", "GingerbreadCollect", "MaterialDrop", "MaterialCollect",
     }
     for _, name in ipairs(rNames) do
@@ -1230,7 +1233,24 @@ function F.InitModulesAsync()
             State.Modules.PotionConfig = safeReq(modulesDir:WaitForChild("PotionConfig", 10))
             State.Modules.GingerbreadConfig = safeReq(modulesDir:WaitForChild("GingerbreadConfig", 10))
             State.Modules.MatchConfig = safeReq(modulesDir:FindFirstChild("MatchConfig"))
+            State.Modules.Settings = safeReq(modulesDir:FindFirstChild("Settings"))
         end
+
+        -- Sync game's persisted AutoSkip setting ("SettingAutoSkip") with Hub UI
+        local savedGameSkip = LocalPlayer:GetAttribute("SettingAutoSkip")
+        if type(savedGameSkip) == "boolean" then
+            Config.AutoSkipWaves = savedGameSkip
+            if F.RefreshUIControls then F.RefreshUIControls() end
+        end
+        F.TrackConn(LocalPlayer:GetAttributeChangedSignal("SettingAutoSkip"):Connect(function()
+            local v = LocalPlayer:GetAttribute("SettingAutoSkip")
+            if type(v) == "boolean" then
+                if v == true or Config.NoSkipWaves == "" then
+                    Config.AutoSkipWaves = v
+                    if F.RefreshUIControls then F.RefreshUIControls() end
+                end
+            end
+        end))
 
         local ps = LocalPlayer:FindFirstChild("PlayerScripts")
         local ctrlDir = ps and ps:FindFirstChild("Controllers")
@@ -1561,25 +1581,66 @@ function F.IsWaveSkipBlocked(wave, filterStr)
     return false
 end
 
+function F.GetGameAutoSkip()
+    local mod = State.Modules.Settings
+    if mod and type(mod.get) == "function" then
+        local ok, v = pcall(mod.get, "AutoSkip")
+        if ok and type(v) == "boolean" then
+            return v
+        end
+    end
+    return LocalPlayer:GetAttribute("SettingAutoSkip") == true
+end
+
+function F.SetGameAutoSkip(enabled)
+    local val = (enabled == true)
+    local mod = State.Modules.Settings
+    if mod and type(mod.set) == "function" then
+        local ok = pcall(mod.set, "AutoSkip", val)
+        if ok then return true end
+    end
+    local r = State.Remotes.SetSetting
+    if r then
+        local ok = pcall(r.FireServer, r, "AutoSkip", val)
+        return ok
+    end
+    return false
+end
+
 function F.StepSkipAndSpeed(now)
     local svs = State.SkipVoteState
     local skipRemote = State.Remotes.SkipVote
+    local curGameAutoSkip = F.GetGameAutoSkip()
+    if State.BindingsReady then
+        local wantWaveSkip = Config.AutoSkipWaves == true and Config.NoSkipWaves == ""
+        if Config.NoSkipWaves ~= "" and curGameAutoSkip == true then
+            F.SetGameAutoSkip(false)
+            curGameAutoSkip = false
+        elseif wantWaveSkip and curGameAutoSkip == false then
+            F.SetGameAutoSkip(true)
+            curGameAutoSkip = true
+        elseif Config.AutoSkipWaves == false and curGameAutoSkip == true and Config.NoSkipWaves == "" then
+            F.SetGameAutoSkip(false)
+            curGameAutoSkip = false
+        end
+    end
+
     if svs and skipRemote and svs:GetAttribute("Active") == true and LocalPlayer:GetAttribute("SkipVote") == nil then
         local kind = svs:GetAttribute("Kind")
         local wave = tonumber(svs:GetAttribute("Wave")) or F.GetWave()
         local shouldVote = false
         if kind == "Start" and Config.AutoReady then
             shouldVote = true
-        elseif kind == "Wave" and Config.AutoSkipWaves and not F.IsWaveSkipBlocked(wave, Config.NoSkipWaves) then
+        elseif kind == "Wave" and Config.AutoSkipWaves and not F.IsWaveSkipBlocked(wave, Config.NoSkipWaves) and not curGameAutoSkip then
             shouldVote = true
         end
         if shouldVote then
             local key = tostring(kind) .. ":" .. tostring(wave)
             if State.SkipVoteKey ~= key then
                 State.SkipVoteKey = key
-                State.Timers.NextSkipAt = now + hDelay(0.85, 1.85, 0.35)
+                State.Timers.NextSkipAt = now + hDelay(0.65, 1.35, 0.25)
             elseif now >= State.Timers.NextSkipAt and not State.EconomyBusy then
-                State.Timers.NextSkipAt = now + hDelay(0.85, 1.85, 0.35)
+                State.Timers.NextSkipAt = now + hDelay(0.65, 1.35, 0.25)
                 State.Timers.Skip = now
                 task.spawn(function()
                     F.InvokeEconomy(skipRemote, "Vote", true)
@@ -3091,18 +3152,38 @@ local function logStepReject(stepLabel, res, errMsg)
     end
 end
 
-local function waitCashRushTimer(mode, cashReadyClock, actionLabel)
-    if mode ~= "Cash Rush" then return true end
-    local baseDelay = tonumber(Config.CashRushDelay) or 1.0
-    if baseDelay <= 0 and not Config.HumanizeTiming then return true end
-    local extraJit = (Config.HumanizeTiming and baseDelay > 0) and randFloat(0.04, 0.14) or 0
-    local waitSec = baseDelay + extraJit
-    local readyAt = math.max(cashReadyClock or os.clock(), MacroState.LastActionClock) + waitSec
+local function parseDelayRange(raw)
+    local s = tostring(raw or "0.45-0.6"):gsub("%s+", ""):gsub(",", ".")
+    local a, b = s:match("^(%d*%.?%d+)%-(%d*%.?%d+)$")
+    if a and b then
+        local lo = math.clamp(tonumber(a) or 0.45, 0, 10)
+        local hi = math.clamp(tonumber(b) or lo, 0, 10)
+        if lo > hi then lo, hi = hi, lo end
+        return lo, hi
+    end
+    local single = s:match("^(%d*%.?%d+)$")
+    if single then
+        local v = math.clamp(tonumber(single) or 0.45, 0, 10)
+        return v, v
+    end
+    return 0.45, 0.60
+end
+
+local function paceBetweenActions(actionLabel)
+    local consts = State.Modules.Constants
+    local serverFloor = math.max((consts and consts.TOWER_ACTION_COOLDOWN) or 0.05, 0.05)
+    local lo, hi = parseDelayRange(Config.ActionDelayRange)
+    local gap = math.max((lo == hi) and lo or randFloat(lo, hi), serverFloor)
+    local readyAt = MacroState.LastActionClock + gap
     while os.clock() < readyAt and Controller.Running and MacroState.IsPlaying do
         if F.IsEndPhase() then return false end
-        local rem = math.max(0.05, readyAt - os.clock())
-        F.SetStatus(string.format("Cash Rush %s (%.1fs)", tostring(actionLabel or "Wait"), rem))
-        task.wait(math.min(0.05, rem))
+        local rem = readyAt - os.clock()
+        if rem > 0.02 then
+            F.SetStatus(string.format("Delay %.2fs (%s)", rem, tostring(actionLabel or "Next")))
+            task.wait(math.min(0.05, rem))
+        else
+            break
+        end
     end
     return Controller.Running and MacroState.IsPlaying and not F.IsEndPhase()
 end
@@ -3146,8 +3227,11 @@ function F.ExecuteMacroStep(step)
 
     local mode = F.GetEffectiveTimingMode()
     local needWave = tonumber(step.wave) or 0
-    local gateWave = (mode ~= "Cash Rush")
-    local gateTime = (mode == "Exact Timing") or (mode == "Wave + Cash" and (step.action == "sell" or step.action == "ability"))
+    local isSell = (step.action == "sell")
+    local gateWave = (mode ~= "Cash Rush") or isSell
+    local gateTime = (mode == "Exact Timing")
+        or (mode == "Wave + Cash" and (isSell or step.action == "ability"))
+        or (mode == "Cash Rush" and isSell)
 
     if gateWave or gateTime then
         while Controller.Running and MacroState.IsPlaying do
@@ -3171,27 +3255,27 @@ function F.ExecuteMacroStep(step)
             else
                 F.SetStatus(string.format("Step %d/%d Wait W%d", MacroState.CurrentStep, #MacroState.Steps, needWave))
             end
-            waitBriefWake(0.08)
+            waitBriefWake(0.05)
         end
     end
     if not Controller.Running or not MacroState.IsPlaying or F.IsEndPhase() then return false end
-
-    local consts = State.Modules.Constants
-    local minPace = Config.HumanizeTiming
-        and randFloat(0.20, 0.38)
-        or math.max((consts and consts.TOWER_ACTION_COOLDOWN) or 0.05, 0.05)
-    local since = os.clock() - MacroState.LastActionClock
-    if since < minPace then task.wait(minPace - since) end
 
     local stepIdx = MacroState.CurrentStep
     local totalSteps = #MacroState.Steps
 
     if step.action == "move" then
+        if not Config.ReplayWalkSteps then
+            return true
+        end
         local pArr = step.pos or { 0, 0, 0 }
         local targetPos = Vector3.new(tonumber(pArr[1]) or 0, tonumber(pArr[2]) or 0, tonumber(pArr[3]) or 0)
+        local collectWaitDeadline = os.clock() + 1.2
         while Controller.Running and MacroState.IsPlaying and not F.IsEndPhase() and (State.PresentBusy or State.DropBusy) do
+            if os.clock() >= collectWaitDeadline then
+                return true
+            end
             F.SetStatus("Move wait (collecting)")
-            task.wait(0.10)
+            task.wait(0.08)
         end
         if not Controller.Running or not MacroState.IsPlaying or F.IsEndPhase() then return false end
         local char = State.CurrentCharacter or LocalPlayer.Character
@@ -3199,7 +3283,6 @@ function F.ExecuteMacroStep(step)
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         if not (char and hrp and hum) then return false end
         if math.sqrt((hrp.Position.X - targetPos.X)^2 + (hrp.Position.Z - targetPos.Z)^2) <= 4.0 then
-            F.Log(string.format("Step %d/%d MOVE skipped (already near %.1f,%.1f)", stepIdx, totalSteps, targetPos.X, targetPos.Z))
             return true
         end
         F.SetStatus(string.format("Walking to (%.0f, %.0f)", targetPos.X, targetPos.Z))
@@ -3229,7 +3312,7 @@ function F.ExecuteMacroStep(step)
             if not obs or not obsId then return true end
             price = F.GetObstaclePrice(obs)
         end
-        if not waitCashRushTimer(mode, os.clock(), "Clear Obs") then return false end
+        if not paceBetweenActions("Clear Obs") then return false end
         obs, obsId = findMatchingObstacle(step)
         if not obs or not obsId then return true end
 
@@ -3279,7 +3362,7 @@ function F.ExecuteMacroStep(step)
             F.SetStatus(string.format("Need $%d Place %s", price, step.tower))
             waitBriefWake(0.05)
         end
-        if not waitCashRushTimer(mode, os.clock(), "Place " .. step.tower) then return false end
+        if not paceBetweenActions("Place " .. step.tower) then return false end
 
         local pArr = step.pos or { 0, 0, 0 }
         local rawPos = Vector3.new(tonumber(pArr[1]) or 0, tonumber(pArr[2]) or 0, tonumber(pArr[3]) or 0)
@@ -3314,7 +3397,7 @@ function F.ExecuteMacroStep(step)
                 for _, obs in ipairs(F.FindObstaclesBlockingPos(finalPos, tSz)) do
                     if F.GetCash() >= obs.Price then
                         F.ClearObstacleById(obs.Id)
-                        task.wait(hDelay(0.18, 0.35, 0.08))
+                        task.wait(hDelay(0.12, 0.25, 0.06))
                     end
                 end
             end
@@ -3387,7 +3470,7 @@ function F.ExecuteMacroStep(step)
                 F.SetStatus(string.format("Need $%d Upg %s -> Lv%d", cost, t.Name, (t.Upgrade or 1) + 1))
                 waitBriefWake(0.05)
             end
-            if not waitCashRushTimer(mode, os.clock(), "Upg " .. t.Name) then return false end
+            if not paceBetweenActions("Upg " .. t.Name) then return false end
 
             local prevUpg = t.Upgrade or 1
             local t0 = os.clock()
@@ -3402,7 +3485,7 @@ function F.ExecuteMacroStep(step)
                         stepIdx, totalSteps, t.Name, tostring(step.unitId), tid, prevUpg + 1, reasonStr))
                 end
                 F.SetStatus(string.format("Wait Unlock (%s): %s", reasonStr, t.Name))
-                task.wait(hDelay(0.14, 0.25, 0.08))
+                task.wait(hDelay(0.12, 0.22, 0.06))
             else
                 loggedLockWait = ""
                 local waitEnd = os.clock() + 1.8
@@ -3416,7 +3499,6 @@ function F.ExecuteMacroStep(step)
                 F.Log(string.format("Step %d/%d UPGRADED %s (#%s tid=%d) Lv%d -> Lv%d ($%d, %dms)",
                     stepIdx, totalSteps, t.Name, tostring(step.unitId), tid,
                     prevUpg, (afterT and afterT.Upgrade) or (prevUpg + 1), cost, math.round((os.clock() - t0) * 1000)))
-                task.wait(hDelay(0.10, 0.22, 0.04))
             end
         end
         return false
@@ -3428,7 +3510,8 @@ function F.ExecuteMacroStep(step)
         local t = State.LiveTowers[tid]
         local def = t and td and td[t.Name]
         if not t or (def and ts and not ts.fights(def)) then return true end
-        if not waitIfStunned(tid, 1.5) then return false end
+        if not waitIfStunned(tid, 1.2) then return false end
+        if not paceBetweenActions("Target " .. t.Name) then return false end
 
         local desired = tostring(step.target or "First")
         for _ = 1, 4 do
@@ -3436,7 +3519,7 @@ function F.ExecuteMacroStep(step)
             if not t or t.Selling or t.Targeting == desired then break end
             MacroState.LastActionClock = os.clock()
             F.InvokeEconomy(actionRemote, "Target", tid)
-            task.wait(hDelay(0.06, 0.14, 0.04))
+            task.wait(0.06)
         end
         local finalT = State.LiveTowers[tid]
         if finalT and finalT.Targeting == desired then
@@ -3452,8 +3535,8 @@ function F.ExecuteMacroStep(step)
             MacroState.SoldUnits[step.unitId] = true
             return true
         end
-        if not waitIfStunned(tid, 1.5) then return false end
-        if not waitCashRushTimer(mode, os.clock(), "Sell " .. tostring(step.tower)) then return false end
+        if not waitIfStunned(tid, 1.2) then return false end
+        if not paceBetweenActions("Sell " .. tostring(step.tower)) then return false end
         F.SetStatus("Selling " .. tostring(step.tower))
         MacroState.LastActionClock = os.clock()
         local ok, res, extra = F.InvokeEconomy(actionRemote, "Sell", tid)
@@ -3923,12 +4006,19 @@ function UIHelpers.addToggle(parent, order, labelTxt, key, onChange)
         btn.TextColor3 = v and Theme.Bg or Theme.SubText
     end
     refresh()
+    UI.Refreshers[key] = refresh
     bindButtonClick(btn, function()
         Config[key] = not Config[key]
         F.SaveConfig()
         refresh()
         if onChange then onChange(Config[key]) end
     end)
+end
+
+function F.RefreshUIControls()
+    for _, fn in pairs(UI.Refreshers) do
+        pcall(fn)
+    end
 end
 
 function UIHelpers.addCycle(parent, order, labelTxt, key, options, onChange)
@@ -3999,8 +4089,6 @@ function UIHelpers.addStepper(parent, order, labelTxt, key, stepVal, minVal, max
     local function refresh()
         if key == "MaxMatches" and Config[key] <= 0 then
             valLbl.Text = "Unlimited"
-        elseif key == "CashRushDelay" and Config[key] <= 0 then
-            valLbl.Text = "Instant (0s)"
         else
             valLbl.Text = string.format(fmt, Config[key])
         end
@@ -4028,7 +4116,7 @@ function UIHelpers.addStepper(parent, order, labelTxt, key, stepVal, minVal, max
     mk(0.89, "+", stepVal)
 end
 
-function UIHelpers.addTextInput(parent, order, labelTxt, key, placeholder)
+function UIHelpers.addTextInput(parent, order, labelTxt, key, placeholder, onChange)
     local row = UIHelpers.makeRow(parent, order, 24)
     local lbl = Instance.new("TextLabel")
     lbl.Size = UDim2.new(0.48, 0, 1, 0)
@@ -4058,6 +4146,7 @@ function UIHelpers.addTextInput(parent, order, labelTxt, key, placeholder)
         Config[key] = tostring(box.Text or ""):match("^%s*(.-)%s*$") or ""
         box.Text = Config[key]
         F.SaveConfig()
+        if onChange then onChange(Config[key], box) end
     end))
 end
 
@@ -4127,8 +4216,20 @@ end
 local function buildMatchTab(tabMatch)
     local cardWave = UIHelpers.makeCard(tabMatch, 1, "Wave, Speed & End Match")
     UIHelpers.addToggle(cardWave, 1, "Auto Ready (Start Match)", "AutoReady")
-    UIHelpers.addToggle(cardWave, 2, "Auto Skip Waves", "AutoSkipWaves")
-    UIHelpers.addTextInput(cardWave, 3, "Hold Skip Waves", "NoSkipWaves", "e.g. 15, 25-30, 28+")
+    UIHelpers.addToggle(cardWave, 2, "Auto Skip Waves (Game Sync)", "AutoSkipWaves", function(val)
+        if val and Config.NoSkipWaves == "" then
+            F.SetGameAutoSkip(true)
+        else
+            F.SetGameAutoSkip(false)
+        end
+    end)
+    UIHelpers.addTextInput(cardWave, 3, "Hold Skip Waves", "NoSkipWaves", "e.g. 15, 25-30, 28+", function(txt)
+        if txt == "" and Config.AutoSkipWaves then
+            F.SetGameAutoSkip(true)
+        elseif txt ~= "" then
+            F.SetGameAutoSkip(false)
+        end
+    end)
     UIHelpers.addToggle(cardWave, 4, "Auto Propose Speed", "AutoSpeed", function()
         State.LastSpeedRejected = false
         State.Timers.SpeedPropose = 0
@@ -4239,11 +4340,18 @@ local function buildMacroTab(tabMacro)
     UIHelpers.addCycle(cardSettings, 1, "Timing Mode", "TimingMode", { "Wave + Cash", "Exact Timing", "Cash Rush", "From Macro" }, function()
         State.StepsDirty = true
     end)
-    UIHelpers.addStepper(cardSettings, 2, "Cash Rush Delay", "CashRushDelay", 0.25, 0.0, 5.0, "%.2fs")
+    UIHelpers.addTextInput(cardSettings, 2, "Action Delay (e.g. 0.45-0.6)", "ActionDelayRange", "0.45-0.6", function(txt, box)
+        local lo, hi = parseDelayRange(txt)
+        local norm = (math.abs(lo - hi) < 1e-4) and tostring(lo) or (tostring(lo) .. "-" .. tostring(hi))
+        Config.ActionDelayRange = norm
+        if box then box.Text = norm end
+        F.SaveConfig()
+    end)
     UIHelpers.addToggle(cardSettings, 3, "Auto-Play On Match Start", "AutoPlayMacro")
     UIHelpers.addToggle(cardSettings, 4, "Record Abilities", "RecordAbilities")
     UIHelpers.addToggle(cardSettings, 5, "Record Character Walk", "RecordMovement")
-    UIHelpers.addToggle(cardSettings, 6, "Smart Assist (Obstacles/Tiles/Stun)", "SmartAssist")
+    UIHelpers.addToggle(cardSettings, 6, "Replay Walk Steps", "ReplayWalkSteps")
+    UIHelpers.addToggle(cardSettings, 7, "Smart Assist (Tiles/Obstacles)", "SmartAssist")
 
     local cardSteps = UIHelpers.makeCard(tabMacro, 3, "Steps Queue")
     local stepHdr = Instance.new("TextLabel")
